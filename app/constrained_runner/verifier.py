@@ -64,12 +64,10 @@ def run_independent_verification(
     project_key: Optional[str] = None,
 ) -> VerificationResult:
     """Giai đoạn 4: Kiểm định độc lập diff (chống lộ secret/conflict) & chạy test hồi quy."""
-    rules = env_rules or load_environment_rules()
+    rules = (env_rules or load_environment_rules()).for_project(project_key)
     diff_violations: list[str] = []
 
     for rule in rules.forbidden_diff_patterns:
-        if getattr(rule, "project_key", None) and project_key and rule.project_key != project_key:
-            continue
         try:
             if re.search(rule.pattern, diff_text, flags=re.MULTILINE):
                 diff_violations.append(f"[{rule.id}] {rule.message}")

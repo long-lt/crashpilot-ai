@@ -34,6 +34,15 @@ for review rather than merged by display title or reassigned; they may coexist
 with newly scoped rows. The additive SQLite upgrade leaves existing IDs,
 evidence links and task history in place. Back up the database before upgrading.
 
+Environment rules with no project are global. Project-only path rules and
+mechanical checks are stored under `project_rules`, and project audit/diff
+rules carry `project_key`. Existing unscoped rules stay global; review old
+unscoped entries if they were meant for only one project. A rollback is
+refused if the rule file has newer edits rather than silently overwriting them.
+Project settings accept JSON booleans, and editing a project does not recreate
+it after deletion. An explicitly removed Agent slot is disabled, not inherited
+from obsolete routing entries.
+
 ## Configure projects
 
 To configure projects by hand, copy `config/projects.example.yaml` to

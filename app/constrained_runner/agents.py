@@ -526,12 +526,51 @@ def probe_cli_agent(
     return info
 
 
+PIPELINE_ROUTES = {
+    "collect_group": ("collect_group",),
+    "prepare_context": ("prepare_context",),
+    "agent_execution": ("bug_fix", "performance", "code_gardening", "experimental"),
+    "validate_deliver": ("verifier", "verify_fix"),
+}
+
+
+def sync_step_routing(settings: AgentSettings, steps, *, strict: bool = False) -> None:
+    """Explicit step assignments supersede legacy route entries, including removed slots."""
+    for step_key in steps:
+        routes = PIPELINE_ROUTES[step_key]
+        settings.routing.update(dict.fromkeys(routes, "none"))
+        items = settings.pipeline_steps.get(step_key, [])
+        if len(routes) == 1:
+            if items:
+                settings.routing[step_key] = items[0].agent_id
+            continue
+        seen = set()
+        for item in items:
+            route = item.track
+            if not route:
+                continue
+            if route not in routes or route in seen:
+                if strict:
+                    raise ValueError(f"Phân công không hợp lệ: {step_key}/{route}")
+                continue
+            settings.routing[route] = item.agent_id
+            seen.add(route)
+
+
 def load_agent_settings(path: Path | str | None = None) -> AgentSettings:
     cfg_path = Path(path if path is not None else DEFAULT_AGENTS_CONFIG_PATH)
     if not cfg_path.exists():
         return AgentSettings()
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    return AgentSettings.model_validate(raw)
+    settings = AgentSettings.model_validate(raw)
+    provided = raw.get("pipeline_steps")
+    if isinstance(provided, dict):
+        # A partially stored step map inherits only omitted step defaults, not removed rows.
+        settings.pipeline_steps = {**default_pipeline_steps(settings.routing), **settings.pipeline_steps}
+        sync_step_routing(settings, PIPELINE_ROUTES.keys() & provided.keys())
+    else:
+        settings.pipeline_steps = default_pipeline_steps(settings.routing)
+    return settings
 
 
 def save_agent_settings(settings: AgentSettings, path: Path | str | None = None) -> Path:

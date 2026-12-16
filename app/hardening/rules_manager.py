@@ -72,6 +72,11 @@ class CustomAuditRule(BaseModel):
         return _validate_regex(value)
 
 
+class ProjectRules(BaseModel):
+    forbidden_path_patterns: list[str] = Field(default_factory=list)
+    extra_mechanical_checks: list[list[str]] = Field(default_factory=list)
+
+
 class EnvironmentRules(BaseModel):
     forbidden_path_patterns: list[str] = Field(
         default_factory=lambda: [
@@ -88,6 +93,38 @@ class EnvironmentRules(BaseModel):
     forbidden_diff_patterns: list[DiffRule] = Field(default_factory=list)
     custom_audit_rules: list[CustomAuditRule] = Field(default_factory=list)
     extra_mechanical_checks: list[list[str]] = Field(default_factory=list)
+
+    project_rules: dict[str, ProjectRules] = Field(default_factory=dict)
+
+    def for_project(self, project_key: str | None) -> "EnvironmentRules":
+        scoped = self.project_rules.get(project_key or "") or ProjectRules()
+        return self.model_copy(update={
+            "forbidden_path_patterns": list(dict.fromkeys(
+                [*self.forbidden_path_patterns, *scoped.forbidden_path_patterns]
+            )),
+            "extra_mechanical_checks": [list(cmd) for cmd in dict.fromkeys(
+                tuple(cmd) for cmd in [*self.extra_mechanical_checks, *scoped.extra_mechanical_checks]
+            )],
+            "forbidden_diff_patterns": [
+                row for row in self.forbidden_diff_patterns if row.project_key in (None, project_key)
+            ],
+            "custom_audit_rules": [
+                row for row in self.custom_audit_rules if row.project_key in (None, project_key)
+            ],
+            "project_rules": {},
+        })
+
+    def entries_at(self, project_key: str | None) -> "EnvironmentRules":
+        """Configuration view for editing: retain scope, not flattened effective values."""
+        return self.model_copy(update={
+            "forbidden_diff_patterns": [
+                row for row in self.forbidden_diff_patterns if row.project_key in (None, project_key)
+            ],
+            "custom_audit_rules": [
+                row for row in self.custom_audit_rules if row.project_key in (None, project_key)
+            ],
+            "project_rules": {key: row for key, row in self.project_rules.items() if key == project_key},
+        })
 
 
 def load_environment_rules(path: Path | str | None = None) -> EnvironmentRules:
@@ -263,8 +300,9 @@ def add_forbidden_path_pattern(
     with editing_config(cfg_path):
         before_yaml = read_rules_yaml_text(cfg_path)
         rules = load_environment_rules(cfg_path)
-        if clean not in rules.forbidden_path_patterns:
-            rules.forbidden_path_patterns.append(clean)
+        scope = rules if project_key is None else rules.project_rules.setdefault(project_key, ProjectRules())
+        if clean not in scope.forbidden_path_patterns:
+            scope.forbidden_path_patterns.append(clean)
         saved = save_environment_rules(rules, cfg_path)
         after_yaml = read_rules_yaml_text(cfg_path)
     change_id = record_rule_change(
@@ -308,11 +346,12 @@ def add_extra_mechanical_check(
     with editing_config(cfg_path):
         before_yaml = read_rules_yaml_text(cfg_path)
         rules = load_environment_rules(cfg_path)
-        if tokens not in rules.extra_mechanical_checks:
-            rules.extra_mechanical_checks.append(tokens)
+        scope = rules if project_key is None else rules.project_rules.setdefault(project_key, ProjectRules())
+        if tokens not in scope.extra_mechanical_checks:
+            scope.extra_mechanical_checks.append(tokens)
         saved = save_environment_rules(rules, cfg_path)
         after_yaml = read_rules_yaml_text(cfg_path)
-    cmd_str = " ".join(tokens)
+    cmd_str = shlex.join(tokens)
     change_id = record_rule_change(
         db,
         action=action,
@@ -351,35 +390,45 @@ def delete_environment_rule(
         k = (kind or "").strip().lower()
         if k in ("audit_rule", "custom_audit_rules"):
             before = len(rules.custom_audit_rules)
-            rules.custom_audit_rules = [r for r in rules.custom_audit_rules if r.id != str(target)]
+            rules.custom_audit_rules = [
+                rule for rule in rules.custom_audit_rules
+                if (rule.id, rule.project_key) != (str(target), project_key)
+            ]
             removed = len(rules.custom_audit_rules) < before
         elif k in ("diff_rule", "forbidden_diff_patterns"):
             before = len(rules.forbidden_diff_patterns)
-            rules.forbidden_diff_patterns = [r for r in rules.forbidden_diff_patterns if r.id != str(target)]
+            rules.forbidden_diff_patterns = [
+                rule for rule in rules.forbidden_diff_patterns
+                if (rule.id, rule.project_key) != (str(target), project_key)
+            ]
             removed = len(rules.forbidden_diff_patterns) < before
-        elif k in ("forbidden_path", "forbidden_path_patterns"):
-            before = len(rules.forbidden_path_patterns)
-            rules.forbidden_path_patterns = [p for p in rules.forbidden_path_patterns if p != str(target)]
-            removed = len(rules.forbidden_path_patterns) < before
-        elif k in ("extra_check", "extra_mechanical_checks"):
+        elif k in ("forbidden_path", "forbidden_path_patterns", "extra_check", "extra_mechanical_checks"):
+            scope = rules if project_key is None else rules.project_rules.get(project_key)
             removed = False
-            if isinstance(target, int) or str(target).isdigit():
-                idx = int(target)
-                if 0 <= idx < len(rules.extra_mechanical_checks):
-                    rules.extra_mechanical_checks.pop(idx)
+            if scope is not None and k in ("forbidden_path", "forbidden_path_patterns"):
+                if str(target) in scope.forbidden_path_patterns:
+                    scope.forbidden_path_patterns.remove(str(target))
                     removed = True
-            else:
-                target_str = str(target).strip()
-                before = len(rules.extra_mechanical_checks)
-                rules.extra_mechanical_checks = [
-                    c for c in rules.extra_mechanical_checks if " ".join(c) != target_str
-                ]
-                removed = len(rules.extra_mechanical_checks) < before
+            elif scope is not None:
+                if isinstance(target, int) or str(target).isdigit():
+                    idx = int(target)
+                    if 0 <= idx < len(scope.extra_mechanical_checks):
+                        scope.extra_mechanical_checks.pop(idx)
+                        removed = True
+                else:
+                    tokens = shlex.split(str(target))
+                    if tokens in scope.extra_mechanical_checks:
+                        scope.extra_mechanical_checks.remove(tokens)
+                        removed = True
+            if removed and project_key and not (
+                scope.forbidden_path_patterns or scope.extra_mechanical_checks
+            ):
+                rules.project_rules.pop(project_key, None)
         else:
             raise ValueError(f"Loại luật không hợp lệ: {kind}")
 
-        saved = save_environment_rules(rules, cfg_path)
-        after_yaml = read_rules_yaml_text(cfg_path)
+        saved = save_environment_rules(rules, cfg_path) if removed else cfg_path
+        after_yaml = read_rules_yaml_text(cfg_path) if removed else before_yaml
 
     change_id = None
     if removed:
@@ -440,12 +489,18 @@ def rollback_rule_change(
     target = db.query(RuleChangeHistoryModel).filter(RuleChangeHistoryModel.id == change_id).first()
     if not target:
         raise ValueError(f"Không tìm thấy bản ghi lịch sử #{change_id}.")
+    if target.rolled_back:
+        raise ValueError(f"Thay đổi #{change_id} đã được hoàn tác.")
     parsed = yaml.safe_load(target.before_yaml) or {}
     restored_rules = EnvironmentRules.model_validate(parsed)
 
     cfg_path = Path(path if path is not None else DEFAULT_ENV_RULES_PATH)
     with editing_config(cfg_path):
         current_yaml = read_rules_yaml_text(cfg_path)
+        expected = EnvironmentRules.model_validate(yaml.safe_load(target.after_yaml) or {})
+        current = EnvironmentRules.model_validate(yaml.safe_load(current_yaml) or {})
+        if current != expected:
+            raise ValueError("Luật đã thay đổi sau mốc này. Không hoàn tác để tránh mất các thay đổi mới hơn.")
         saved = save_environment_rules(restored_rules, cfg_path)
         after_yaml = read_rules_yaml_text(cfg_path)
 
@@ -463,13 +518,15 @@ def rollback_rule_change(
             rt = canonical_rule_type(target.rule_type or prop.rule_type)
             rid = str(target.rule_id or prop.rule_key or "")
             if rt == "forbidden_diff_patterns":
-                still_present = any(r.id == rid for r in restored_rules.forbidden_diff_patterns)
+                still_present = any(r.id == rid and r.project_key == target.project_key for r in restored_rules.forbidden_diff_patterns)
             elif rt == "custom_audit_rules":
-                still_present = any(r.id == rid for r in restored_rules.custom_audit_rules)
+                still_present = any(r.id == rid and r.project_key == target.project_key for r in restored_rules.custom_audit_rules)
             elif rt == "forbidden_path_patterns":
-                still_present = rid in restored_rules.forbidden_path_patterns
+                scope = restored_rules.project_rules.get(target.project_key, ProjectRules()) if target.project_key else restored_rules
+                still_present = rid in scope.forbidden_path_patterns
             elif rt == "extra_mechanical_checks":
-                still_present = any(" ".join(c) == rid for c in restored_rules.extra_mechanical_checks)
+                scope = restored_rules.project_rules.get(target.project_key, ProjectRules()) if target.project_key else restored_rules
+                still_present = any(shlex.join(c) == rid or " ".join(c) == rid for c in scope.extra_mechanical_checks)
             if not still_present:
                 prop.status = "pending_review"
                 prop.decided_at = None

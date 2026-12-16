@@ -4223,6 +4223,9 @@
       const auditRules = rules.custom_audit_rules || [];
       const pathRules = rules.forbidden_path_patterns || [];
       const extraChecks = rules.extra_mechanical_checks || [];
+      const scopedRules = rules.project_rules?.[pd.project.key] || {};
+      const projectPaths = scopedRules.forbidden_path_patterns || [];
+      const projectChecks = scopedRules.extra_mechanical_checks || [];
       const history = h.change_history || [];
 
       const propBadge = (st) => {
@@ -4245,7 +4248,7 @@
           <div class="grid-4">
             <div class="kpi-card"><span class="kpi-label">Review Center</span><strong class="kpi-value tabular">${sm.review_needed ?? reviews.length}</strong></div>
             <div class="kpi-card"><span class="kpi-label">Pending Proposals</span><strong class="kpi-value tabular" style="color:#b45309;">${sm.pending_proposals ?? proposals.filter(p => p.status === "pending_review").length}</strong></div>
-            <div class="kpi-card"><span class="kpi-label">Active Rules</span><strong class="kpi-value tabular">${diffRules.length + auditRules.length + pathRules.length + extraChecks.length}</strong></div>
+            <div class="kpi-card"><span class="kpi-label">Active Rules</span><strong class="kpi-value tabular">${diffRules.length + auditRules.length + pathRules.length + extraChecks.length + projectPaths.length + projectChecks.length}</strong></div>
             <div class="kpi-card"><span class="kpi-label">Change History</span><strong class="kpi-value tabular">${history.length}</strong></div>
           </div>
         </section>
@@ -4316,19 +4319,25 @@
                     <td><span class="badge badge-danger">forbidden_diff_patterns</span></td>
                     <td><div class="mono" style="font-weight:600;">${esc(r.id)}</div><div class="mono" style="font-size:11px;color:var(--ink-muted);">${esc(r.pattern)}</div></td>
                     <td>${esc(r.project_key || "global")}</td>
-                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="diff_rule" data-target="${esc(r.id)}">✕</button></td>
+                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="diff_rule" data-target="${esc(r.id)}" data-rule-project="${esc(r.project_key || "")}">✕</button></td>
                   </tr>`).join("")}
                   ${auditRules.map(r => `<tr>
                     <td><span class="badge badge-accent">custom_audit_rules</span></td>
                     <td><div class="mono" style="font-weight:600;">${esc(r.id)}</div><div class="mono" style="font-size:11px;color:var(--ink-muted);">${esc(r.pattern)}</div></td>
                     <td>${esc(r.project_key || "global")}</td>
-                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="audit_rule" data-target="${esc(r.id)}">✕</button></td>
+                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="audit_rule" data-target="${esc(r.id)}" data-rule-project="${esc(r.project_key || "")}">✕</button></td>
                   </tr>`).join("")}
-                  ${pathRules.map(p => `<tr>
+                  ${[...pathRules.map(p => [p, ""]), ...projectPaths.map(p => [p, pd.project.key])].map(([p, scope]) => `<tr>
                     <td><span class="badge badge-neutral">forbidden_path_patterns</span></td>
                     <td class="mono">${esc(p)}</td>
-                    <td>global</td>
-                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="forbidden_path" data-target="${esc(p)}">✕</button></td>
+                    <td>${esc(scope || "global")}</td>
+                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="forbidden_path" data-target="${esc(p)}" data-rule-project="${esc(scope)}">✕</button></td>
+                  </tr>`).join("")}
+                  ${[...extraChecks.map((c, i) => [c, i, ""]), ...projectChecks.map((c, i) => [c, i, pd.project.key])].map(([c, i, scope]) => `<tr>
+                    <td><span class="badge badge-neutral">extra_mechanical_checks</span></td>
+                    <td class="mono">${esc(c.join(" "))}</td>
+                    <td>${esc(scope || "global")}</td>
+                    <td style="text-align:right;"><button type="button" class="btn btn-sm" data-pd-del-rule="extra_check" data-target="${i}" data-rule-project="${esc(scope)}">✕</button></td>
                   </tr>`).join("")}
                 </tbody>
               </table>
@@ -5136,7 +5145,7 @@
             try {
               await api("/api/hardening/rules/delete", {
                 method: "POST",
-                body: JSON.stringify({ kind: btn.dataset.pdDelRule, target: btn.dataset.target, project_key: pd.project.key }),
+                body: JSON.stringify({ kind: btn.dataset.pdDelRule, target: btn.dataset.target, project_key: btn.dataset.ruleProject || null }),
               });
               showToast(vi ? "Đã xóa luật và ghi vào Change History." : "Rule removed.");
               state.hardeningRules = null;

@@ -207,7 +207,7 @@ def sample_recent_runs(
 ) -> dict[str, Any]:
     """Lấy mẫu kiểm tra các lượt chạy gần nhất và đề xuất nâng cấp luật môi trường (Giai đoạn 5)."""
     rdir = Path(runs_dir)
-    rules = load_environment_rules(env_rules_path)
+    rules = load_environment_rules(env_rules_path).for_project(project_key)
     if preloaded_reports is not None:
         raw_reports = list(preloaded_reports)
     else:
@@ -301,7 +301,7 @@ def propose_rules_with_ai_agent(
 ) -> dict[str, Any]:
     """Dùng CLI Agent (read-only sandbox) đọc các lượt chạy lỗi/bị chặn thực tế để đề xuất Rule mới cho Giai đoạn 5."""
     sampled = sample_recent_runs(runs_dir=runs_dir, env_rules_path=env_rules_path, limit=limit, project_key=project_key)
-    rules = load_environment_rules(env_rules_path)
+    rules = load_environment_rules(env_rules_path).for_project(project_key)
     flaw_runs = sampled["flaw_runs"]
     if not flaw_runs:
         return {
@@ -558,6 +558,8 @@ def decide_rule_proposal(
         raise ValueError("Hành động không hợp lệ (chỉ chấp nhận 'approve' hoặc 'reject').")
 
     payload = json.loads(row.payload_json or "{}")
+    if scope not in {"project", "global"} or (scope == "project" and not row.project_key):
+        raise ValueError("Đề xuất không có dự án hợp lệ để áp dụng luật riêng.")
     eff_proj = row.project_key if scope == "project" else None
     rt = canonical_rule_type(row.rule_type)
     apply_res: dict[str, Any]

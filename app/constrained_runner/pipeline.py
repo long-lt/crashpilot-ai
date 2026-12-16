@@ -339,7 +339,7 @@ class ConstrainedFourStepRunner:
         execution_config.auto_merge = config.auto_merge and not any(
             fnmatch.fnmatchcase(config.base_branch, rule) for rule in config.protected_branches
         )
-        env_rules_stage1 = load_environment_rules()
+        env_rules_stage1 = load_environment_rules().for_project(cluster.project_key)
         execution_config.forbidden_path_patterns = list(
             dict.fromkeys([*config.forbidden_path_patterns, *env_rules_stage1.forbidden_path_patterns])
         )
@@ -506,7 +506,7 @@ class ConstrainedFourStepRunner:
                 defaults = [[str(local_pytest), "-q"]]
         execution_config.auto_merge = config.auto_merge and not any(
             fnmatch.fnmatchcase(config.base_branch, rule) for rule in config.protected_branches)
-        env_rules_stage1 = load_environment_rules()
+        env_rules_stage1 = load_environment_rules().for_project(cluster.project_key)
         execution_config.forbidden_path_patterns = list(
             dict.fromkeys([*config.forbidden_path_patterns, *env_rules_stage1.forbidden_path_patterns])
         )
@@ -1187,7 +1187,7 @@ class ConstrainedFourStepRunner:
         expected_patch_sha256: str | None = None,
     ) -> tuple[StepResult, str, Optional[str], str]:
         repo_root = Path(config.repository_path).expanduser()
-        env_rules = load_environment_rules()
+        env_rules = load_environment_rules().for_project(cluster.project_key)
         changed_files: list[str] = []
         diff_stat = ""
         diff_text = ""

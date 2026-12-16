@@ -214,29 +214,58 @@ def get_project_console_urls(project: dict[str, Any]) -> list[tuple[str, str]]:
     return urls
 
 
-def upsert_project_config(payload: dict[str, Any], path: str | None = None) -> dict[str, Any]:
+class ProjectConfigValidationError(ValueError):
+    """Invalid fields in a proposed write; existing YAML stays unchanged."""
+
+
+def validate_project_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ProjectConfigValidationError(f"'{field}' phải là true hoặc false (kiểu boolean).")
+    return value
+
+
+def upsert_project_config(
+    payload: dict[str, Any], path: str | None = None, *, existing_only: bool = False,
+) -> dict[str, Any]:
     with editing_config(_resolve_projects_path(path)):
-        return _upsert_project_config(payload, path)
+        return _upsert_project_config(payload, path, existing_only=existing_only)
 
 
 def _update_execution_settings(exec_cfg: dict[str, Any], payload: dict[str, Any]) -> None:
     """Use identical delivery, verification and retry settings for create and update."""
     for efield in ("auto_run", "dry_run", "auto_create_pr", "auto_merge"):
         if efield in payload:
-            exec_cfg[efield] = bool(payload[efield])
+            exec_cfg[efield] = validate_project_bool(payload[efield], efield)
     for nfield in ("max_clusters_per_cycle", "max_retries"):
         if nfield in payload and payload[nfield] is not None:
             exec_cfg[nfield] = max(0 if nfield == "max_retries" else 1, int(payload[nfield]))
-    if "protected_branches" in payload and isinstance(payload["protected_branches"], list):
-        exec_cfg["protected_branches"] = [str(b).strip() for b in payload["protected_branches"] if str(b).strip()]
-    if "runtime_verifier" in payload and isinstance(payload["runtime_verifier"], dict):
+    if "protected_branches" in payload:
+        branches = payload["protected_branches"]
+        if not isinstance(branches, list) or any(not isinstance(b, str) or not b.strip() for b in branches):
+            raise ProjectConfigValidationError("'protected_branches' phải là danh sách tên nhánh hợp lệ.")
+        exec_cfg["protected_branches"] = list(dict.fromkeys(b.strip() for b in branches))
+    if "runtime_verifier" in payload:
+        from app.constrained_runner.models import RuntimeVerifierConfig
+
         rv_in = payload["runtime_verifier"]
-        cur_rv = dict(exec_cfg.get("runtime_verifier") or {})
-        cur_rv.update(rv_in)
+        if not isinstance(rv_in, dict):
+            raise ProjectConfigValidationError("'runtime_verifier' phải là một đối tượng.")
+        cur_rv = {**(exec_cfg.get("runtime_verifier") or {}), **rv_in}
+        try:
+            unknown = set(rv_in) - set(RuntimeVerifierConfig.model_fields)
+            if unknown:
+                raise ValueError(f"Trường không được hỗ trợ: {', '.join(sorted(unknown))}")
+            if "enabled" in rv_in:
+                validate_project_bool(rv_in["enabled"], "runtime_verifier.enabled")
+            RuntimeVerifierConfig.model_validate(cur_rv)
+        except ValueError as exc:
+            raise ProjectConfigValidationError(f"Cấu hình Runtime Verifier không hợp lệ: {exc}") from exc
         exec_cfg["runtime_verifier"] = cur_rv
 
 
-def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> dict[str, Any]:
+def _upsert_project_config(
+    payload: dict[str, Any], path: str | None = None, *, existing_only: bool = False,
+) -> dict[str, Any]:
     """Thêm mới hoặc cập nhật 1 dự án trong config/projects.yaml."""
     key = str(payload.get("key") or "").strip()
     if not key:
@@ -259,6 +288,10 @@ def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> 
     config_path = _resolve_projects_path(path)
     projects = load_all_projects(str(config_path)) if config_path.exists() else []
     existing_idx = next((i for i, p in enumerate(projects) if p.get("key") == key), None)
+    if existing_only and existing_idx is None:
+        raise KeyError(f"Không tìm thấy dự án '{key}'.")
+    if "enabled" in payload:
+        validate_project_bool(payload["enabled"], "enabled")
 
     console_url = str(payload.get("console_url") or "").strip()
     console_url_ios = str(payload.get("console_url_ios") or "").strip()

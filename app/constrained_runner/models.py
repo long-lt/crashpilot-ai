@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -27,18 +27,18 @@ class RuntimeVerifierConfig(BaseModel):
     """Cấu hình Giai đoạn 4 — Verifier chạy app tự động (Web CDP/Playwright hoặc Flutter Mobile)."""
 
     enabled: bool = False
-    mode: str = "web_cdp"  # "web_cdp" | "flutter_mobile"
+    mode: Literal["web_cdp", "flutter_mobile"] = "web_cdp"
     # Cho mode web_cdp:
     url: Optional[str] = None
     start_command: Optional[list[str]] = None
-    startup_timeout_sec: int = 30
-    fuzz_clicks: int = 8
+    startup_timeout_sec: int = Field(default=30, ge=1, strict=True)
+    fuzz_clicks: int = Field(default=8, ge=0, strict=True)
     # Cho mode flutter_mobile:
     device_id: Optional[str] = None
     test_target: str = "integration_test"
     android_package: Optional[str] = None
-    monkey_events: int = 0
-    timeout_sec: int = 180
+    monkey_events: int = Field(default=0, ge=0, strict=True)
+    timeout_sec: int = Field(default=180, ge=1, strict=True)
 
 
 class ConstraintConfig(BaseModel):

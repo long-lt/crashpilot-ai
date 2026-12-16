@@ -294,17 +294,21 @@ def update_agent_settings_api(payload: dict = Body(...)):
 
 def _update_agent_settings(payload):
     from app.constrained_runner.agents import (
+        PIPELINE_ROUTES,
         PipelineAgentAssignment,
         detect_installed_agents,
         load_agent_settings,
         save_agent_settings,
+        sync_step_routing,
     )
 
     settings = load_agent_settings()
     valid_ids = set(settings.profiles.keys()) | {"none"}
 
     if "enable_agent_execution" in payload:
-        settings.enable_agent_execution = bool(payload["enable_agent_execution"])
+        if not isinstance(payload["enable_agent_execution"], bool):
+            raise HTTPException(status_code=422, detail="'enable_agent_execution' phải là boolean.")
+        settings.enable_agent_execution = payload["enable_agent_execution"]
     if "default_agent" in payload:
         da = str(payload["default_agent"])
         if da not in valid_ids:
@@ -317,10 +321,12 @@ def _update_agent_settings(payload):
                 raise HTTPException(status_code=400, detail=f"Agent không hợp lệ cho '{need}': {aid}")
             settings.routing[need] = aid
         # Đồng bộ ngược sang pipeline_steps để không bị lệch giữa 2 cấu trúc
-        for step_key in ("collect_group", "prepare_context", "agent_execution", "validate_deliver"):
-            for item in settings.pipeline_steps.get(step_key) or []:
-                if item.track and item.track in settings.routing:
-                    item.agent_id = settings.routing[item.track]
+        for step_key, routes in PIPELINE_ROUTES.items():
+            for i, item in enumerate(settings.pipeline_steps.get(step_key) or []):
+                route = step_key if len(routes) == 1 and i == 0 else item.track
+                if route and route in payload["routing"]:
+                    item.agent_id = settings.routing[route]
+        sync_step_routing(settings, PIPELINE_ROUTES)
     if "models" in payload and isinstance(payload["models"], dict):
         for agent_id, model_val in payload["models"].items():
             if agent_id in settings.profiles:
@@ -333,15 +339,14 @@ def _update_agent_settings(payload):
                 if "timeout_sec" in pdata and pdata["timeout_sec"]:
                     settings.profiles[agent_id].timeout_sec = max(30, int(pdata["timeout_sec"]))
     if "pipeline_steps" in payload and isinstance(payload["pipeline_steps"], dict):
-        allowed_steps = {"collect_group", "prepare_context", "agent_execution", "validate_deliver"}
         new_steps: dict[str, list[PipelineAgentAssignment]] = {}
         for step_key, items in payload["pipeline_steps"].items():
-            if step_key not in allowed_steps or not isinstance(items, list):
-                continue
+            if step_key not in PIPELINE_ROUTES or not isinstance(items, list):
+                raise HTTPException(status_code=422, detail=f"Bước hoặc danh sách phân công không hợp lệ: {step_key}")
             parsed: list[PipelineAgentAssignment] = []
             for item in items:
                 if not isinstance(item, dict):
-                    continue
+                    raise HTTPException(status_code=422, detail=f"Phân công không hợp lệ cho bước '{step_key}'.")
                 aid = str(item.get("agent_id") or "").strip()
                 if aid not in valid_ids:
                     raise HTTPException(status_code=400, detail=f"Agent không hợp lệ cho bước '{step_key}': {aid}")
@@ -358,16 +363,10 @@ def _update_agent_settings(payload):
             new_steps[step_key] = parsed
         if new_steps:
             settings.pipeline_steps.update(new_steps)
-            # Đồng bộ routing cho cả 4 bước pipeline (collect_group, prepare_context, agent_execution, validate_deliver)
-            for step_key in ("collect_group", "prepare_context", "agent_execution", "validate_deliver"):
-                items_for_step = settings.pipeline_steps.get(step_key)
-                if items_for_step is not None and step_key in ("collect_group", "prepare_context") and len(items_for_step) == 0:
-                    settings.routing[step_key] = "none"
-                for item in items_for_step or []:
-                    if item.track:
-                        settings.routing[item.track] = item.agent_id
-                    elif step_key in ("collect_group", "prepare_context"):
-                        settings.routing[step_key] = item.agent_id
+            try:
+                sync_step_routing(settings, new_steps, strict=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     saved_path = save_agent_settings(settings)
     return {
@@ -477,11 +476,13 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
 
 @app.post("/api/settings/projects")
 def upsert_project_settings_api(payload: dict = Body(...), db: Session = Depends(get_db)):
-    from app.config import load_all_projects, upsert_project_config
+    from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
     try:
         saved = upsert_project_config(payload)
+    except ProjectConfigValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -491,14 +492,13 @@ def upsert_project_settings_api(payload: dict = Body(...), db: Session = Depends
 
 @app.patch("/api/settings/projects/{project_key}")
 def patch_project_settings_api(project_key: str, payload: dict = Body(...), db: Session = Depends(get_db)):
-    from app.config import load_all_projects, toggle_project_enabled, upsert_project_config
+    from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
     try:
-        if set(payload.keys()) == {"enabled"}:
-            saved = toggle_project_enabled(project_key, bool(payload["enabled"]))
-        else:
-            saved = upsert_project_config({**payload, "key": project_key})
+        saved = upsert_project_config({**payload, "key": project_key}, existing_only=True)
+    except ProjectConfigValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -544,7 +544,7 @@ def update_wakeup_schedule_api(payload: dict = Body(default_factory=dict)):
 def get_environment_rules_api():
     from app.hardening import load_environment_rules
 
-    return load_environment_rules().model_dump(mode="json", exclude_none=True)
+    return load_environment_rules().entries_at(None).model_dump(mode="json", exclude_none=True)
 
 
 @app.post("/api/hardening/rules")
@@ -593,13 +593,16 @@ def delete_environment_rule_api(payload: dict = Body(...), db: Session = Depends
     kind = str(payload.get("kind") or "").strip()
     target = payload.get("target")
     if target is None:
-        target = payload.get("id") or payload.get("pattern") or payload.get("index")
+        target = next((payload[k] for k in ("id", "pattern", "index") if payload.get(k) is not None), None)
     if not kind or target is None:
         raise HTTPException(status_code=400, detail="Thiếu thông tin kind hoặc target để xóa luật.")
     try:
-        return delete_environment_rule(kind, target, db=sess, project_key=proj_key)
-    except Exception as exc:
+        result = delete_environment_rule(kind, target, db=sess, project_key=proj_key)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not result["deleted"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy luật trong phạm vi đã chọn.")
+    return result
 
 
 @app.get("/api/hardening/sampling")
@@ -1313,7 +1316,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         task_by_cluster={cid: t.task_id for cid, t in task_by_cluster.items()},
         task_by_run=task_id_by_run,
     )
-    active_rules = load_environment_rules().model_dump(mode="json", exclude_none=True)
+    active_rules = load_environment_rules().entries_at(project_key).model_dump(mode="json", exclude_none=True)
     rule_history = list_rule_change_history(db, project_key=project_key, limit=30)
     review_items: list[dict] = []
     for r in prs:
@@ -1460,7 +1463,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
             "auto_merge": bool(exec_cfg.get("auto_merge", False)),
             "max_clusters_per_cycle": int(exec_cfg.get("max_clusters_per_cycle") or 3),
             "max_retries": int(exec_cfg.get("max_retries") if exec_cfg.get("max_retries") is not None else 1),
-            "protected_branches": list(exec_cfg.get("protected_branches") or ["main", "master", "production"]),
+            "protected_branches": list(exec_cfg.get("protected_branches", ["main", "master", "production"])),
             "runtime_verifier": {
                 "enabled": bool(rv_cfg.get("enabled", False)),
                 "mode": str(rv_cfg.get("mode") or ("flutter_mobile" if proj_cfg.get("platform") == "flutter" else "web_cdp")),
