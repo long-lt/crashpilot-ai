@@ -17,7 +17,7 @@ from app.analyzer.source_mapper import build_diagnosis_report
 from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, classify_run_status
 from app.db.database import get_db, init_db
 from app.db.task_lifecycle import task_dispatch_blocked
-from app.db.models import IssueModel, ProjectModel
+from app.db.models import IssueModel, ProjectModel, TaskModel
 
 
 DASHBOARD_FILE = Path(__file__).with_name("dashboard.html")
@@ -36,9 +36,11 @@ async def lifespan(_app: FastAPI):
         startup = os.environ.get("CRASHPILOT_STARTUP_CYCLE") == "1"
         delay = scheduler.interval if startup else int(os.environ.get("CRASHPILOT_SYNC_INITIAL_DELAY_MIN", scheduler.interval))
         scheduler.start(initial_delay_minutes=delay, startup=startup)
-    yield
-    if scheduler:
-        await scheduler.stop()
+    try:
+        yield
+    finally:
+        if scheduler:
+            await scheduler.stop()
 
 
 app = FastAPI(
@@ -104,8 +106,8 @@ def _queue_cycle(project_key=None, cluster_id=None):
             raise HTTPException(404, "Không tìm thấy dự án.")
         if not project.get("enabled", False):
             raise HTTPException(409, "Dự án đang tắt.")
-    if not scheduler or not scheduler.interval:
-        raise HTTPException(status_code=400, detail="Scheduler disabled (CRASHPILOT_SYNC_INTERVAL_MIN=0)")
+    if not scheduler:
+        raise HTTPException(status_code=503, detail="Bộ xử lý đồng bộ chưa sẵn sàng.")
     queued = scheduler.trigger_now(project_key, cluster_id)
     return {"queued": queued, "reason": None if queued else "already_running",
             "project_key": project_key, "cluster_id": cluster_id}
@@ -151,6 +153,9 @@ def list_issues(
             "issue_id": i.issue_id,
             "project_key": i.project_key,
             "firebase_project_id": i.firebase_project_id,
+            "firebase_app_id": i.firebase_app_id,
+            "provider_issue_id": i.provider_issue_id,
+            "identity_status": i.identity_status,
             "platform": i.platform,
             "title": i.title,
             "subtitle": i.subtitle,
@@ -202,6 +207,9 @@ def get_issue_detail(issue_id: str, db: Session = Depends(get_db), project_key: 
         "issue_id": issue.issue_id,
         "project_key": issue.project_key,
         "firebase_project_id": issue.firebase_project_id,
+        "firebase_app_id": issue.firebase_app_id,
+        "provider_issue_id": issue.provider_issue_id,
+        "identity_status": issue.identity_status,
         "platform": issue.platform,
         "title": issue.title,
         "subtitle": issue.subtitle,
@@ -733,43 +741,71 @@ def _compute_pipeline_steps_state(latest_run: Optional[dict], has_clusters: bool
     ]
 
 
-def _build_trend_7d(issues: list[IssueModel], runs: list[dict], project_key: Optional[str] = None) -> list[dict]:
+def _build_trend_7d(
+    tasks: list[TaskModel], runs: list[dict], project_key: Optional[str] = None,
+    *, clusters: list[dict] | None = None,
+) -> list[dict]:
     now = datetime.now(timezone.utc)
     days = [(now - timedelta(days=i)).date() for i in range(6, -1, -1)]
     created_by_day = {d.isoformat(): 0 for d in days}
-    completed_by_day = {d.isoformat(): 0 for d in days}
+    completed_by_day = dict.fromkeys(created_by_day, 0)
 
-    for iss in issues:
-        if project_key and iss.project_key != project_key:
-            continue
-        dt = iss.created_at or iss.updated_at
-        if dt:
-            key = dt.date().isoformat()
-            if key in created_by_day:
-                created_by_day[key] += 1
+    def day(dt):
+        if isinstance(dt, str):
+            dt = _parse_iso_dt(dt)
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).date().isoformat()
 
-    seen_cluster_created: set[tuple[str, str]] = set()
-    for r in reversed(runs):
-        if project_key and r.get("project_key") != project_key:
+    created = {}
+    completed = {}
+
+    def task_key(project, cluster):
+        if project and cluster and (not project_key or project == project_key):
+            return project, cluster
+        return None
+
+    def keep_earliest(target, key, value):
+        stamp = day(value)
+        if key is not None and stamp is not None and (key not in target or stamp < target[key]):
+            target[key] = stamp
+
+    for task in tasks:
+        keep_earliest(created, task_key(task.project_key, task.cluster_id), task.created_at)
+    durable_keys = set(created)
+    for cluster in clusters or []:
+        key = task_key(cluster.get("project_key"), cluster.get("cluster_id"))
+        if key is None or key in durable_keys:
             continue
-        dt = _parse_iso_dt(_run_timestamp(r))
-        if dt:
-            key = dt.date().isoformat()
-            cid_pair = (str(r.get("project_key") or ""), str(r.get("cluster_id") or r.get("run_id") or ""))
-            if cid_pair not in seen_cluster_created:
-                seen_cluster_created.add(cid_pair)
-                if key in created_by_day:
-                    created_by_day[key] += 1
-            if classify_run_status(_run_status(r)) == "completed" and key in completed_by_day:
-                completed_by_day[key] += 1
+        event_days = [day(event.get("collected_at")) for event in cluster.get("events", [])]
+        dates = [value for value in event_days if value is not None]
+        if dates:
+            earliest_day = min(dates)
+            if key not in created or earliest_day < created[key]:
+                created[key] = earliest_day
+        else:
+            keep_earliest(created, key, cluster.get("updated_at"))
+    for run in runs:
+        key = task_key(run.get("project_key"), run.get("cluster_id"))
+        if key is None:
+            continue
+        if key not in durable_keys:
+            keep_earliest(created, key, run.get("created_at") or _run_timestamp(run))
+        if not run.get("dry_run") and classify_run_status(_run_status(run)) == "completed":
+            keep_earliest(completed, key, _run_timestamp(run))
+
+    for stamp in created.values():
+        if stamp in created_by_day:
+            created_by_day[stamp] += 1
+    for stamp in completed.values():
+        if stamp in completed_by_day:
+            completed_by_day[stamp] += 1
 
     return [
-        {
-            "date": d.isoformat(),
-            "label": d.strftime("%b %d"),
-            "created": created_by_day[d.isoformat()],
-            "completed": completed_by_day[d.isoformat()],
-        }
+        {"date": d.isoformat(), "label": d.strftime("%b %d"),
+         "created": created_by_day[d.isoformat()], "completed": completed_by_day[d.isoformat()]}
         for d in days
     ]
 
@@ -1032,7 +1068,7 @@ def get_dashboard_overview_api(
         "processing_flow": _compute_pipeline_steps_state(runs[0] if runs else None, len(clusters) > 0),
         "projects_overview": projects_overview,
         "recent_activity": activity[:6],
-        "trend_7d": _build_trend_7d(issues, runs, project_key=project_key),
+        "trend_7d": _build_trend_7d(db.query(TaskModel).all(), runs, project_key=project_key, clusters=clusters),
         "failed_tasks": failed_tasks[:8],
         "workers": {
             "running": len(active_runs) + (1 if sync_info.get("running") else 0),
@@ -1447,7 +1483,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         "discovery_status": discovery_status,
         "task_queue": task_queue,
         "execution_pipeline": _compute_pipeline_steps_state(runs[0] if runs else None, len(clusters) > 0),
-        "progress_7d": _build_trend_7d(issues, runs, project_key=project_key),
+        "progress_7d": _build_trend_7d(task_models, runs, project_key=project_key, clusters=clusters),
         "recent_tasks": recent_tasks,
         "verifications": verifications_center,
         "hardening": hardening_center,

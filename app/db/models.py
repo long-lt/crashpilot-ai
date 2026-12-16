@@ -31,6 +31,9 @@ class IssueModel(Base):
     project_key = Column(String(100), ForeignKey("projects.key"), nullable=False, primary_key=True)
     firebase_project_id = Column(String(150), nullable=False)
     platform = Column(String(50), nullable=True)
+    firebase_app_id = Column(String(150), nullable=True)
+    source_scope = Column(String(255), nullable=True)
+    provider_issue_id = Column(String(150), nullable=True)
     title = Column(String(500), nullable=False)
     subtitle = Column(Text, nullable=True)
     issue_type = Column(String(50), default="fatal")
@@ -44,7 +47,16 @@ class IssueModel(Base):
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     project = relationship("ProjectModel", back_populates="issues")
-    details = relationship("CrashDetailModel", back_populates="issue", cascade="all, delete-orphan")
+    details = relationship(
+        "CrashDetailModel", back_populates="issue", cascade="all, delete-orphan",
+        order_by="CrashDetailModel.id",
+    )
+
+    @property
+    def identity_status(self) -> str:
+        if self.firebase_app_id and self.provider_issue_id:
+            return "app_scoped"
+        return "provisional" if self.source_scope else "unresolved"
 
 
 class CrashDetailModel(Base):

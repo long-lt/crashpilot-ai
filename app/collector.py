@@ -2,8 +2,10 @@ import asyncio
 import logging
 import re
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote, urlsplit
 
 from app.browser.extractor import CrashlyticsExtractor
 from app.browser.session import FirebaseBrowser
@@ -14,7 +16,7 @@ from app.config import (
     project_sources,
     resolve_crashlytics_backend,
 )
-from app.crashlytics import CrashlyticsClient
+from app.crashlytics import APP_ID, CrashlyticsClient
 from app.firebase_cli import FirebaseCliAuthError, FirebaseCliClient, FirebaseCliError
 from app.db.database import SessionLocal, init_db
 from app.db.repository import (
@@ -25,6 +27,17 @@ from app.db.repository import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _browser_source_scope(url: str) -> tuple[str | None, str]:
+    parsed = urlsplit(url)
+    path = unquote(parsed.path).rstrip("/")
+    for component in path.split("/"):
+        if APP_ID.fullmatch(component):
+            return component, component
+    # Route variants not exposing provider app ID remain distinct and explicitly unverified.
+    identity = f"{parsed.netloc.lower()}{path}"
+    return None, "console:" + sha256(identity.encode()).hexdigest()
 
 
 async def sync_crashlytics(
@@ -137,6 +150,7 @@ async def sync_crashlytics(
                         print("Warning: Crashlytics dashboard took too long or table not detected.")
 
                     list_page_url = page.url
+                    app_id, source_scope = _browser_source_scope(list_page_url)
                     snap_dir = Path("data/snapshots")
                     snap_dir.mkdir(parents=True, exist_ok=True)
                     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -154,7 +168,8 @@ async def sync_crashlytics(
                     results["total_issues_found"] += len(issues)
 
                     # Click into top N rows to resolve real Firebase issue IDs, URLs, and full stack traces
-                    detail_count = min(len(issues), fetch_details_limit)
+                    detail_count = min(len(issues), max(fetch_details_limit, 0))
+                    inspected = 0
                     for idx in range(detail_count):
                         issue = issues[idx]
                         print(f"  [{idx + 1}/{detail_count}] Inspecting issue: {issue.title[:60]} ({issue.events_count} events)...")
@@ -169,7 +184,15 @@ async def sync_crashlytics(
                             print(f"  Warning: Row index {idx} no longer available.")
                             break
 
-                        await rows[idx].click()
+                        inspected = idx + 1
+                        row = rows[idx]
+                        observed = await extractor.parse_issue_row(row, p_key, p_id, platform, list_page_url)
+                        if observed.issue_id != issue.issue_id:
+                            # The list can reorder on reload. Keep the aggregate, not someone else's detail.
+                            with SessionLocal() as db:
+                                save_or_update_issue(db, issue, firebase_app_id=app_id, source_scope=source_scope)
+                            continue
+                        await row.click()
                         # Wait for URL to navigate to /issues/<id>
                         try:
                             await page.wait_for_url("**/issues/**", timeout=15000)
@@ -178,27 +201,32 @@ async def sync_crashlytics(
                         await page.wait_for_timeout(4000)
 
                         # Resolve real Firebase issue_id and URL
-                        m = re.search(r"/issues/([a-zA-Z0-9_-]+)", page.url)
-                        if m:
-                            issue.issue_id = m.group(1)
-                            issue.issue_url = page.url
-
+                        m = re.search(r"/issues/([a-zA-Z0-9_-]+)(?:/|$)", urlsplit(page.url).path)
+                        detail_app_id, _ = _browser_source_scope(page.url)
+                        if (not m or (app_id and detail_app_id and detail_app_id != app_id) or
+                                (not issue.issue_id.startswith("row_") and issue.issue_id != m.group(1))):
+                            with SessionLocal() as db:
+                                save_or_update_issue(db, issue, firebase_app_id=app_id, source_scope=source_scope)
+                            logger.warning("Skipped mismatched Crashlytics detail for %s", p_key)
+                            continue
+                        issue.issue_id = m.group(1)
+                        issue.issue_url = page.url
                         detail = await extractor.extract_issue_detail(issue.issue_id)
 
                         db = SessionLocal()
                         try:
-                            save_or_update_issue(db, issue)
-                            save_crash_detail(db, p_key, detail)
+                            save_or_update_issue(db, issue, firebase_app_id=app_id, source_scope=source_scope)
+                            save_crash_detail(db, p_key, detail, source_scope=source_scope)
                             results["details_extracted"] += 1
                         finally:
                             db.close()
 
                     # Save remaining issues beyond detail limit
-                    if len(issues) > detail_count:
+                    if len(issues) > inspected:
                         db = SessionLocal()
                         try:
-                            for issue in issues[detail_count:]:
-                                save_or_update_issue(db, issue)
+                            for issue in issues[inspected:]:
+                                save_or_update_issue(db, issue, firebase_app_id=app_id, source_scope=source_scope)
                         finally:
                             db.close()
 
@@ -257,11 +285,11 @@ def _sync_api(projects: list[dict], fetch_details_limit: int) -> dict:
                             issues = list(client.issues(project, app_id))
                             results["total_issues_found"] += len(issues)
                             for issue in issues:
-                                save_or_update_issue(db, issue)
+                                save_or_update_issue(db, issue, firebase_app_id=app_id)
                             for issue in issues[:max(fetch_details_limit, 0)]:
                                 detail = client.detail(app_id, issue.issue_id)
                                 if detail is not None:
-                                    save_crash_detail(db, project_key, detail)
+                                    save_crash_detail(db, project_key, detail, source_scope=app_id)
                                     results["details_extracted"] += 1
                         except RefreshError:
                             raise
@@ -315,11 +343,11 @@ def _sync_firebase_cli(projects: list[dict], fetch_details_limit: int) -> dict:
                             issues = list(client.issues(project, app_id))
                             results["total_issues_found"] += len(issues)
                             for issue in issues:
-                                save_or_update_issue(db, issue)
+                                save_or_update_issue(db, issue, firebase_app_id=app_id)
                             for issue in issues[:max(fetch_details_limit, 0)]:
                                 detail = client.detail(app_id, issue.issue_id)
                                 if detail is not None:
-                                    save_crash_detail(db, project_key, detail)
+                                    save_crash_detail(db, project_key, detail, source_scope=app_id)
                                     results["details_extracted"] += 1
                         except FirebaseCliAuthError:
                             raise

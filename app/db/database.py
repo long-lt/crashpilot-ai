@@ -33,6 +33,15 @@ def init_db():
     Base.metadata.create_all(bind=engine)
     # create_all skips indexes on tables already present in pre-upgrade databases.
     with engine.begin() as conn:
+        # Add provenance without rewriting existing issue IDs, detail links or task history.
+        # Acquire the SQLite write lock before inspecting columns (serve/sync can start together).
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(issues)")}
+        for name, storage in (("firebase_app_id", "VARCHAR(150)"),
+                              ("source_scope", "VARCHAR(255)"),
+                              ("provider_issue_id", "VARCHAR(150)")):
+            if name not in columns:
+                conn.exec_driver_sql(f"ALTER TABLE issues ADD COLUMN {name} {storage}")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_issues_project ON issues(project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_details_issue ON crash_details(issue_id, project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_project ON tasks(project_key)")

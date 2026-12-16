@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Optional
@@ -36,56 +37,25 @@ def sync_projects(db: Session, projects_config: list[dict]) -> None:
     db.commit()
 
 
-def _is_temp_row_id(issue_id: str) -> bool:
-    return issue_id.startswith("row_")
+def scoped_issue_id(provider_issue_id: str, source_scope: str | None) -> str:
+    if not source_scope:
+        return provider_issue_id
+    packed = json.dumps([source_scope, provider_issue_id], separators=(",", ":"))
+    # ':' is not in the Firebase/browser issue ID alphabet.
+    return "scoped:" + hashlib.sha256(packed.encode()).hexdigest()
 
 
-def _norm(text: Optional[str]) -> str:
-    return (text or "").strip().lower()
-
-
-def _subtitle_matches(a: Optional[str], b: Optional[str]) -> bool:
-    na, nb = _norm(a), _norm(b)
-    if not na or not nb:
-        return True
-    return na == nb or na[:30] == nb[:30]
-
-
-def save_or_update_issue(db: Session, issue: CrashIssue) -> IssueModel:
-    """Upsert an issue from Crashlytics, preventing duplicates between temp row_ IDs and real Firebase IDs."""
-    existing = (
-        db.query(IssueModel)
-        .filter(IssueModel.issue_id == issue.issue_id, IssueModel.project_key == issue.project_key)
-        .first()
-    )
-
-    same_proj = (
-        db.query(IssueModel)
-        .filter(IssueModel.project_key == issue.project_key, IssueModel.title == issue.title)
-        .all()
-    )
-
-    if not _is_temp_row_id(issue.issue_id):
-        # Đang lưu Firebase ID thật -> luôn xóa mọi bản ghi ID tạm `row_...` cũ cùng project + title
-        for stale in same_proj:
-            if _is_temp_row_id(stale.issue_id) and _subtitle_matches(stale.subtitle, issue.subtitle):
-                db.delete(stale)
-        db.flush()
-    elif not existing:
-        # Đang lưu ID tạm `row_...` -> nếu đã có bản ghi Firebase ID thật tương ứng thì cập nhật vào nó
-        real_match = next(
-            (r for r in same_proj if not _is_temp_row_id(r.issue_id) and _subtitle_matches(r.subtitle, issue.subtitle)),
-            None,
-        )
-        if real_match:
-            real_match.events_count = issue.events_count
-            real_match.users_count = issue.users_count
-            real_match.updated_at = utc_now()
-            db.commit()
-            db.refresh(real_match)
-            return real_match
+def save_or_update_issue(
+    db: Session, issue: CrashIssue, *, firebase_app_id: str | None = None,
+    source_scope: str | None = None,
+) -> IssueModel:
+    """Save exact source identity. A title/subtitle never proves two issues are the same."""
+    source_scope = firebase_app_id or source_scope
+    issue_id = scoped_issue_id(issue.issue_id, source_scope)
+    existing = db.get(IssueModel, (issue_id, issue.project_key))
 
     if existing:
+        existing.platform = issue.platform or existing.platform
         existing.title = issue.title
         existing.subtitle = issue.subtitle
         existing.issue_type = issue.issue_type
@@ -101,7 +71,10 @@ def save_or_update_issue(db: Session, issue: CrashIssue) -> IssueModel:
         return existing
     else:
         new_issue = IssueModel(
-            issue_id=issue.issue_id,
+            issue_id=issue_id,
+            provider_issue_id=issue.issue_id if not issue.issue_id.startswith("row_") else None,
+            source_scope=source_scope,
+            firebase_app_id=firebase_app_id,
             project_key=issue.project_key,
             firebase_project_id=issue.firebase_project_id,
             platform=issue.platform,
@@ -123,33 +96,29 @@ def save_or_update_issue(db: Session, issue: CrashIssue) -> IssueModel:
         return new_issue
 
 
-def save_crash_detail(db: Session, project_key: str, detail: CrashDetail) -> CrashDetailModel:
-    """Upsert crash detail without inserting duplicate rows for the same event_id or stack trace."""
+def save_crash_detail(
+    db: Session, project_key: str, detail: CrashDetail, *, source_scope: str | None = None,
+) -> CrashDetailModel:
+    """Match known event IDs exactly. Only provisional observations may use a stack fallback."""
+    issue_id = scoped_issue_id(detail.issue_id, source_scope)
+    event_id = (detail.event_id or "").strip() or None
     frames_str = json.dumps([f.model_dump() for f in detail.frames], ensure_ascii=False)
     logs_str = json.dumps(detail.logs, ensure_ascii=False)
     keys_str = json.dumps(detail.keys, ensure_ascii=False)
 
+    candidates = db.query(CrashDetailModel).filter_by(issue_id=issue_id, project_key=project_key)
     existing = None
-    if detail.event_id:
-        existing = (
-            db.query(CrashDetailModel)
-            .filter(
-                CrashDetailModel.issue_id == detail.issue_id,
-                CrashDetailModel.project_key == project_key,
-                CrashDetailModel.event_id == detail.event_id,
-            )
-            .first()
-        )
-    if not existing and detail.stack_trace_raw:
-        existing = (
-            db.query(CrashDetailModel)
-            .filter(
-                CrashDetailModel.issue_id == detail.issue_id,
-                CrashDetailModel.project_key == project_key,
-                CrashDetailModel.stack_trace_raw == detail.stack_trace_raw,
-            )
-            .first()
-        )
+    if event_id:
+        existing = candidates.filter_by(event_id=event_id).order_by(CrashDetailModel.id).first()
+    elif detail.stack_trace_raw:
+        existing = candidates.filter(
+            CrashDetailModel.event_id.is_(None),
+            CrashDetailModel.stack_trace_raw == detail.stack_trace_raw,
+            CrashDetailModel.timestamp == detail.timestamp,
+            CrashDetailModel.app_version == detail.app_version,
+            CrashDetailModel.os_version == detail.os_version,
+            CrashDetailModel.device_model == detail.device_model,
+        ).order_by(CrashDetailModel.id).first()
 
     if existing:
         existing.timestamp = detail.timestamp or existing.timestamp
@@ -167,9 +136,9 @@ def save_crash_detail(db: Session, project_key: str, detail: CrashDetail) -> Cra
         return existing
 
     model = CrashDetailModel(
-        issue_id=detail.issue_id,
+        issue_id=issue_id,
         project_key=project_key,
-        event_id=detail.event_id,
+        event_id=event_id,
         timestamp=detail.timestamp,
         app_version=detail.app_version,
         os_version=detail.os_version,

@@ -36,7 +36,9 @@ class CrashlyticsContextSource(ContextSource):
                 severity = "critical" if issue.events_count >= 10 else ("high" if issue.issue_type == "fatal" else "medium")
                 # Fingerprint gom theo blame_file:line nếu có, ngược lại theo title
                 fp_core = f"{blame_file}:{blame_line}" if blame_file else issue.title.strip().lower()
-                fingerprint = f"{issue.project_key}::crash::{fp_core}"
+                # Preserve legacy history but never attribute an unresolved row to a new app.
+                scope = f"{issue.source_scope}::" if issue.source_scope else ""
+                fingerprint = f"{issue.project_key}::crash::{scope}{fp_core}"
 
                 body_parts = []
                 if issue.subtitle:
@@ -59,7 +61,9 @@ class CrashlyticsContextSource(ContextSource):
                         impact_count=max(1, issue.events_count or 1),
                         source_url=issue.issue_url,
                         metadata={
-                            "firebase_issue_id": issue.issue_id,
+                            "firebase_issue_id": issue.provider_issue_id,
+                            "firebase_app_id": issue.firebase_app_id,
+                            "identity_status": issue.identity_status,
                             "firebase_project_id": issue.firebase_project_id,
                             "platform": issue.platform,
                             "events_count": issue.events_count,

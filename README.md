@@ -23,6 +23,17 @@ database in `data/`. Add your first project with **Add Project** in the sidebar.
 Crash records, run reports, and browser sessions are stored locally and excluded
 from Git.
 
+Setting `CRASHPILOT_SYNC_INTERVAL_MIN=0` disables periodic cycles only; **Run Now**
+still uses the same single worker. The 7-day task trend counts each project/cluster
+once for creation and once for its first recorded non-preview completion (UTC);
+raw crashes and dry-run results are not completed tasks.
+
+Crashlytics issue and event evidence is scoped to the Firebase app. Older rows
+without app provenance and browser rows without a provider issue ID are kept
+for review rather than merged by display title or reassigned; they may coexist
+with newly scoped rows. The additive SQLite upgrade leaves existing IDs,
+evidence links and task history in place. Back up the database before upgrading.
+
 ## Configure projects
 
 To configure projects by hand, copy `config/projects.example.yaml` to

@@ -115,25 +115,25 @@ class SyncScheduler:
     async def _loop(self, initial_delay_minutes: int, startup: bool) -> None:
         if startup:
             await self.run_once(startup=True)
-            if self.interval == 0:
-                return
         delay = timedelta(minutes=initial_delay_minutes)
         while True:
-            self.next_run = datetime.now() + delay
-            timed_out = False
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=delay.total_seconds())
-            except asyncio.TimeoutError:
-                timed_out = True
-            self._wake.clear()
+            if self.interval > 0:
+                self.next_run = datetime.now() + delay
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=delay.total_seconds())
+                except asyncio.TimeoutError:
+                    # Give a manual request received at the timer boundary priority.
+                    if not self._wake.is_set():
+                        await self.run_once(scheduled=True)
+                        delay = timedelta(minutes=self._next_tick_minutes())
+                        continue
+            else:
+                self.next_run = None
+                await self._wake.wait()
             project_key, cluster_id = self._target
             self._target = (None, None)
-            if project_key:
-                await self.run_once(project_key=project_key, cluster_id=cluster_id)
-            elif timed_out:
-                await self.run_once(scheduled=True)
-            else:
-                await self.run_once()
+            self._wake.clear()
+            await self.run_once(project_key=project_key, cluster_id=cluster_id)
             delay = timedelta(minutes=self._next_tick_minutes())
 
     def start(self, initial_delay_minutes: int | None = None, *, startup: bool = False) -> None:
@@ -149,6 +149,9 @@ class SyncScheduler:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        self._wake.clear()
+        self._target = (None, None)
+        self.next_run = None
 
     def status(self) -> dict:
         fmt = lambda d: d.isoformat(timespec="seconds") if d else None
@@ -164,7 +167,7 @@ class SyncScheduler:
         }
 
 
-def scheduler_from_env() -> SyncScheduler | None:
+def scheduler_from_env() -> SyncScheduler:
     """CRASHPILOT_SYNC_INTERVAL_MIN=0 tắt scheduler; mặc định 60 phút."""
     interval = int(os.environ.get("CRASHPILOT_SYNC_INTERVAL_MIN", "60"))
-    return SyncScheduler(interval) if interval > 0 or os.environ.get("CRASHPILOT_STARTUP_CYCLE") == "1" else None
+    return SyncScheduler(interval)
