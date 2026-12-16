@@ -9,6 +9,19 @@ from typing import Optional
 from app.context_collector.base import ContextEvent, EventCluster
 
 
+def reported_users(events: list[dict]) -> int:
+    """Largest reported Crashlytics audience; a conservative lower bound for a group."""
+    counts = [0]
+    for event in events:
+        if event.get("source") != "crashlytics":
+            continue
+        try:
+            counts.append(int((event.get("metadata") or {}).get("users_count") or 0))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return max(counts)
+
+
 class EventBufferQueue:
     """Buffer & Event Queue: gom cụm ContextEvent từ nhiều nguồn theo nguyên nhân gốc."""
 
@@ -51,6 +64,7 @@ class EventBufferQueue:
                     project_key=primary.project_key,
                     title=primary.title,
                     total_impact=total_impact,
+                    total_users=reported_users([event.model_dump() for event in unique_events]),
                     event_count=len(unique_events),
                     sources=sources,
                     blame_file=primary.blame_file,

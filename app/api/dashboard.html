@@ -2449,6 +2449,7 @@
         status_running: "Đang chạy",
         status_pending: "Chờ xử lý",
         status_failed: "Thất bại / Bị chặn",
+        status_inactive: "Tạm dừng / Đã hủy",
         status_active: "Hoạt động",
         status_attention: "Cần chú ý",
         status_disabled: "Đang tắt",
@@ -2606,6 +2607,7 @@
         status_running: "Running",
         status_pending: "Pending",
         status_failed: "Failed / Blocked",
+        status_inactive: "On hold / Cancelled",
         status_active: "Active",
         status_attention: "Attention",
         status_disabled: "Disabled",
@@ -3005,6 +3007,7 @@
         { key: "running", label: t("status_running"), val: ts.running || 0, color: "#2563eb" },
         { key: "pending", label: t("status_pending"), val: ts.pending || 0, color: "#d97706" },
         { key: "failed", label: t("status_failed"), val: ts.failed || 0, color: "#dc2626" },
+        { key: "inactive", label: t("status_inactive"), val: ts.inactive || 0, color: "#64748b" },
       ];
       const r = 60, c = 2 * Math.PI * r;
       let offset = 0;
@@ -3661,7 +3664,7 @@
       if (st === "preview") return "IN_REVIEW";
       if (st === "completed") return "DONE";
       if (st === "failed") return "BLOCKED";
-      if (st === "skipped") return "CANCELLED";
+      if (st === "skipped" || st === "inactive") return "CANCELLED";
       if (st === "on_hold") return "ON_HOLD";
       if (st === "reopened") return "REOPENED";
       return "TODO";
@@ -3727,14 +3730,22 @@
       return "TODO";
     }
 
+    function taskCanRun(task) {
+      return ["TODO", "REOPENED", "BLOCKED"].includes(taskWorkflowStatus(task));
+    }
+
+    function runnableTaskIds(tasks) {
+      return tasks.filter(taskCanRun).map((task) => task.cluster_id || task.id).filter(Boolean);
+    }
+
     function filterTasksByView(tasks, view) {
       const order = { BLOCKED: 0, IN_PROGRESS: 1, REOPENED: 2, TODO: 3, ON_HOLD: 4, DONE: 5, IN_REVIEW: 6, CANCELLED: 7 };
       const statusFilter = normalizeFilterCode(view.filter);
       const platFilter = view.platformFilter || "all";
       return tasks
-        .filter((task) => statusFilter === "all" || taskStep3Status(task) === statusFilter)
+        .filter((task) => statusFilter === "all" || taskWorkflowStatus(task) === statusFilter)
         .filter((task) => platFilter === "all" || taskPlatforms(task).includes(platFilter))
-        .sort((a, b) => (order[taskStep3Status(a)] ?? 9) - (order[taskStep3Status(b)] ?? 9) ||
+        .sort((a, b) => (order[taskWorkflowStatus(a)] ?? 9) - (order[taskWorkflowStatus(b)] ?? 9) ||
           String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
     }
 
@@ -3757,11 +3768,14 @@
         const ib = platformOrder.indexOf(b);
         return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
       });
-      const activePlat = (view.platformFilter && view.platformFilter !== "all" && platformCounts.has(view.platformFilter))
-        ? view.platformFilter : "all";
+      const activePlat = view.platformFilter || "all";
+      if (activePlat !== "all" && !platformCounts.has(activePlat)) {
+        availablePlatforms.push(activePlat);
+        platformCounts.set(activePlat, 0);
+      }
       const effectiveView = { ...view, filter: activeStatusFilter, platformFilter: activePlat };
       const rows = filterTasksByView(tasks, effectiveView);
-      const runnableIds = rows.map((task) => task.cluster_id || task.id).filter(Boolean);
+      const runnableIds = runnableTaskIds(rows);
       const runBtnLabel = vi
         ? `▶ Chạy danh sách đang lọc (${runnableIds.length})`
         : `▶ Run filtered tasks (${runnableIds.length})`;
@@ -3774,7 +3788,7 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <select class="select" id="task-status-filter" aria-label="${esc(statusLabel)}" style="width:auto;min-width:170px;padding:6px 10px;font-size:13px;">
               ${filters.map(([key, label]) => {
-                const count = key === "all" ? statusBase.length : statusBase.filter(task => taskStep3Status(task) === key).length;
+                const count = key === "all" ? statusBase.length : statusBase.filter(task => taskWorkflowStatus(task) === key).length;
                 return `<option value="${esc(key)}" ${activeStatusFilter === key ? "selected" : ""}>${esc(statusLabel)}: ${esc(label)} (${count})</option>`;
               }).join("")}
             </select>
@@ -3801,7 +3815,7 @@
             <span style="display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
               ${plats.map((pl) => `<span class="badge">${esc(platformDisplayLabel(pl))}</span>`).join("")}
               ${priorityBadge(task.priority)}
-              ${workflowStatusBadge(taskStep3Status(task))}
+              ${workflowStatusBadge(taskWorkflowStatus(task))}
             </span>
             <span aria-hidden="true">›</span>
           </button></li>`;
@@ -4650,7 +4664,7 @@
         `;
       }
 
-      const wfStatus = taskStep3Status(task);
+      const wfStatus = taskWorkflowStatus(task);
       const history = (pd.cycles || []).filter(entry => entry.cluster_id === task.id);
       return `<section class="card task-workflow">
           <header class="task-heading" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -4674,7 +4688,7 @@
           ${taskTabsDef.map(([k, lbl]) => `<button type="button" class="task-subtab-btn ${taskTab === k ? "active" : ""}" data-task-tab="${k}">${esc(lbl)}</button>`).join("")}
         </div>
         ${tabBodyHtml}
-        ${task && !["running","completed","preview"].includes(task.status) ? `<div style="margin-top:12px;"><button class="btn btn-primary btn-sm" id="run-single-task-btn" data-cluster-id="${esc(task.id)}">${task.status === "failed" ? tr("Chạy lại tác vụ (Manual Retry)","Retry task") : tr("Chạy tác vụ này","Run this task")}</button></div>` : ""}
+        ${task && taskCanRun(task) ? `<div style="margin-top:12px;"><button class="btn btn-primary btn-sm" id="run-single-task-btn" data-cluster-id="${esc(task.id)}">${task.status === "failed" ? tr("Chạy lại tác vụ (Manual Retry)","Retry task") : tr("Chạy tác vụ này","Run this task")}</button></div>` : ""}
         ${history.length ? `<section class="task-history"><h4>${tr("Lịch sử Runs","Run history")} (${history.length})</h4>
           <ul>${history.map(entry => `<li><time>${esc(fmtTime(entry.created_at))}</time><span class="mono" style="font-size:11.5px;">${esc(entry.run_id)}</span>${statusBadge(entry.status_group, entry.overall_status)}
           ${runLink(entry, tr("Xem nhật ký","View log"))}</li>`).join("")}</ul></section>` : ""}
@@ -4893,7 +4907,8 @@
         const allTasks = pd.recent_tasks || [];
         const filteredTasks = filterTasksByView(allTasks, view);
         if (!view.taskId || !filteredTasks.some((task) => task.id === view.taskId)) {
-          view.taskId = filteredTasks[0]?.id || allTasks[0]?.id || null;
+          view.taskId = filteredTasks[0]?.id || null;
+          if (!view.taskId) view.detail = false;
         }
         const selectedRun = view.runId ? (pd.cycles || []).find((r) => r.run_id === view.runId) : null;
         const selectedTask = allTasks.find((task) => task.id === view.taskId) || null;
@@ -4980,7 +4995,7 @@
         document.getElementById("run-filtered-tasks-btn")?.addEventListener("click", async (e) => {
           const btn = e.currentTarget;
           const filtered = filterTasksByView(allTasks, view);
-          const clusterIds = filtered.map((task) => task.cluster_id || task.id).filter(Boolean);
+          const clusterIds = runnableTaskIds(filtered);
           if (!clusterIds.length) return;
           btn.disabled = true;
           try {
@@ -6144,8 +6159,8 @@
         state.morningSampling = sampRes || {};
 
         const hRules = state.hardeningRules;
-        const auditRules = Array.isArray(hRules.custom_audit_rules) ? hRules.custom_audit_rules : [];
-        const diffRules = Array.isArray(hRules.forbidden_diff_patterns) ? hRules.forbidden_diff_patterns : [];
+        const auditRules = (hRules.custom_audit_rules || []).filter(r => !r.project_key);
+        const diffRules = (hRules.forbidden_diff_patterns || []).filter(r => !r.project_key);
         const pathRules = Array.isArray(hRules.forbidden_path_patterns) ? hRules.forbidden_path_patterns : [];
         const extraChecks = Array.isArray(hRules.extra_mechanical_checks) ? hRules.extra_mechanical_checks : [];
 

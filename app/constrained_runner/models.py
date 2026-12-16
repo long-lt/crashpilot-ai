@@ -107,3 +107,30 @@ def classify_run_status(status: str) -> str:
     if st in FAILED_RUN_STATUSES:
         return "failed"
     return "pending"
+
+
+
+def was_self_healed(run: dict[str, Any]) -> bool:
+    """Do not infer a successful recovery from the number of attempts."""
+    steps = run.get("steps") or []
+    exec_step = next((s for s in steps if (s.get("step_number") or s.get("step")) == 3), {})
+    verify_step = next((s for s in steps if (s.get("step_number") or s.get("step")) == 4), {})
+    status = str(run.get("overall_status") or "").upper()
+    if status in FAILED_RUN_STATUSES or status in _RUNNING_RUN_STATUSES or verify_step.get("status") != "passed":
+        return False
+    rounds = run.get("verification_rounds") or []
+    failures = {"FAIL", "FAILED", "BLOCKED"}
+    if rounds:
+        last = rounds[-1]
+        if str(last.get("verdict") or "").upper() != "PASS" and last.get("passed") is not True:
+            return False
+        if any(str(r.get("verdict") or "").upper() in failures or r.get("passed") is False
+               for r in rounds[:-1]):
+            return True
+    attempts = (exec_step.get("details") or {}).get("attempts") or []
+    return any(
+        (att.get("executor") or {}).get("exit_code") not in (0, None)
+        or bool((att.get("executor") or {}).get("error"))
+        or any(chk.get("passed") is False for chk in att.get("checks") or [])
+        for att in attempts[:-1]
+    )

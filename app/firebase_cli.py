@@ -154,23 +154,26 @@ def _parse_text_frames(section_text: str) -> list[StackFrame]:
 
 def parse_mcp_event_detail(issue_id: str, raw_event: dict[str, Any]) -> CrashDetail:
     """Parse a Crashlytics event returned by Firebase CLI MCP into CrashDetail."""
-    # If the event still has structured list frames (raw API shape), reuse _event_detail.
-    if isinstance(raw_event.get("exceptions"), list) or isinstance(raw_event.get("threads"), list):
-        return _event_detail(issue_id, raw_event)
-
-    sections: list[str] = []
-    for key in ("exceptions", "errors", "threads"):
-        val = raw_event.get(key)
-        if isinstance(val, str) and val.strip():
-            sections.append(val.strip())
-
+    section_keys = ("exceptions", "errors", "threads")
+    structured = {key: [item for item in val if isinstance(item, dict)]
+                  for key in section_keys if isinstance(val := raw_event.get(key), list)}
+    structured_detail = _event_detail(issue_id, structured) if any(structured.values()) else None
+    sections = [text.strip() for key in section_keys
+                if isinstance(text := raw_event.get(key), str) and text.strip()]
     raw_stack = "\n\n".join(sections)
     frames = _parse_text_frames(raw_stack)
+    if structured_detail and structured_detail.frames:
+        raw_stack = "\n\n".join(filter(None, [structured_detail.stack_trace_raw, raw_stack]))
+        frames = structured_detail.frames + frames
+        for i, frame in enumerate(frames):
+            frame.index = i
 
     blame_raw = _maybe_yaml(raw_event.get("blameFrame"))
     blame = blame_raw if isinstance(blame_raw, dict) else {}
     blame_file = blame.get("file")
     blame_line = int(blame.get("line") or 0) or None
+    if not blame_file and structured_detail:
+        blame_file, blame_line = structured_detail.blame_file, structured_detail.blame_line
     if not blame_file:
         app_frame = next((f for f in frames if f.is_app_code and f.file_path), None)
         if app_frame:
@@ -430,18 +433,18 @@ class FirebaseCliClient:
         )
         report_doc = _maybe_yaml(report_text)
         if not isinstance(report_doc, dict):
-            return
+            raise FirebaseCliError("Invalid Crashlytics topIssues response: expected a report.")
         groups_raw = _maybe_yaml(report_doc.get("groups"))
         if not isinstance(groups_raw, list):
-            return
+            raise FirebaseCliError("Invalid Crashlytics topIssues response: expected an issue groups list.")
 
         platform = app_id.split(":")[2] if APP_ID.fullmatch(app_id) else str(project.get("platform") or "unknown")
         for group in groups_raw:
             if not isinstance(group, dict):
-                continue
+                raise FirebaseCliError("Invalid Crashlytics topIssues group: expected an object.")
             issue = group.get("issue")
             if not isinstance(issue, dict) or not issue.get("id"):
-                continue
+                raise FirebaseCliError("Invalid Crashlytics topIssues group: missing issue ID.")
             metrics_list = group.get("metrics") or []
             metrics = metrics_list[0] if isinstance(metrics_list, list) and metrics_list else {}
             yield CrashIssue(

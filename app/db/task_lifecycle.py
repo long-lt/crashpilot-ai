@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
-from app.constrained_runner.models import classify_run_status
+from app.constrained_runner.models import classify_run_status, was_self_healed
 from app.db.models import DiscoveryCycleModel, TaskModel
 
 
@@ -40,7 +40,7 @@ def infer_specialist(category_or_track: Optional[str]) -> str:
         return "code_gardening"
     if val == "experimental":
         return "experimental"
-    return "bug_fix"
+    return "experimental"
 
 
 def specialist_label(specialist: Optional[str], lang: str = "vi") -> str:
@@ -212,7 +212,7 @@ def map_workflow_status(
     """Ánh xạ về 8 trạng thái chuẩn: TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELLED, BLOCKED, ON_HOLD, REOPENED."""
     raw = str(task.raw_status or "").strip().upper()
     if raw in WORKFLOW_STATUSES:
-        if raw == "BLOCKED" and _is_missing_repo_run(latest_run):
+        if raw == "BLOCKED" and not task.manual_workflow_at and _is_missing_repo_run(latest_run):
             return "TODO"
         return raw
     st = str(task.status or "").strip().lower()
@@ -263,6 +263,38 @@ def derive_task_status_from_run(run: Optional[dict[str, Any]]) -> tuple[str, str
     if group == "failed":
         return "failed", raw
     return "ready", "TODO"
+
+
+def should_refresh_task_workflow(task: TaskModel, latest_run: Optional[dict[str, Any]]) -> bool:
+    if task_dispatch_blocked(task):
+        return False
+    run_id = str((latest_run or {}).get("run_id") or "")
+    has_newer_run = bool(run_id and run_id != str(task.latest_run_id or ""))
+    if task.manual_workflow_at or task.status == "reopened":
+        return has_newer_run
+    return True
+
+
+def task_ui_status(task: TaskModel, latest_run: Optional[dict[str, Any]] = None) -> str:
+    workflow = map_workflow_status(task, latest_run)
+    if workflow in {"TODO", "REOPENED"}:
+        return "pending"
+    if workflow in {"ON_HOLD", "CANCELLED"}:
+        return "inactive"
+    if workflow == "DONE":
+        return "completed"
+    if workflow == "BLOCKED":
+        return "failed"
+    if workflow == "IN_REVIEW" and task.status == "preview":
+        return "preview"
+    return "running"
+
+
+def effective_task_ui_status(task: TaskModel | None, latest_run: Optional[dict[str, Any]]) -> str:
+    if task is None or should_refresh_task_workflow(task, latest_run):
+        status, raw = derive_task_status_from_run(latest_run)
+        return task_ui_status(TaskModel(status=status, raw_status=raw), latest_run)
+    return task_ui_status(task, latest_run)
 
 
 def sync_tasks_for_project(
@@ -339,13 +371,14 @@ def sync_tasks_for_project(
         summary_txt = str(ev0.get("body") or c.get("sample_stack_trace") or "").strip()[:2000]
         ev_cnt = int(c.get("event_count") or c.get("total_events") or len(c.get("events") or []))
         impact = int(c.get("total_impact") or ev_cnt)
-        users_cnt = int(c.get("total_users") or 0)
+        from app.context_collector.queue import reported_users
+
+        users_cnt = max(int(c.get("total_users") or 0), reported_users(c.get("events") or []))
         pr_url = verified_pr_by_cluster.get((pk, cid)) or (latest_run.get("pr_url") if latest_run else None)
         latest_rid = str(latest_run.get("run_id") or "") if latest_run else ""
 
         task = by_dedup.get(dedup_key) or by_cluster.get((pk, cid))
         if task:
-            has_newer_run = bool(latest_rid and latest_rid != str(task.latest_run_id or ""))
             _set_if_changed(task, "cluster_id", cid)
             _set_if_changed(task, "dedup_key", dedup_key)
             _set_if_changed(task, "title", str(c.get("title") or task.title or cid)[:500])
@@ -355,9 +388,10 @@ def sync_tasks_for_project(
             if not task.priority_manual:
                 _set_if_changed(task, "priority", prio)
             _set_if_changed(task, "specialist", spec)
-            if not task_dispatch_blocked(task) and (task.status != "reopened" or has_newer_run):
+            if should_refresh_task_workflow(task, latest_run):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
+                _set_if_changed(task, "manual_workflow_at", None)
             _set_if_changed(task, "sources_json", json.dumps(src_labels, ensure_ascii=False))
             if c.get("blame_file"):
                 _set_if_changed(task, "blame_file", c.get("blame_file"))
@@ -424,10 +458,10 @@ def sync_tasks_for_project(
 
         task = by_cluster.get((pk, cid)) or by_dedup.get(dedup_key)
         if task:
-            has_newer_run = bool(latest_rid and latest_rid != str(task.latest_run_id or ""))
-            if not task_dispatch_blocked(task) and (task.status != "reopened" or has_newer_run):
+            if should_refresh_task_workflow(task, latest_run):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
+                _set_if_changed(task, "manual_workflow_at", None)
             _set_if_changed(task, "specialist", spec)
             if latest_rid:
                 _set_if_changed(task, "latest_run_id", latest_rid)
@@ -505,12 +539,9 @@ def serialize_task(
     except Exception:
         sources = ["Crashlytics"]
     primary_source = sources[0] if sources else "Crashlytics"
-    # Tương thích ngược với UI filter cũ ('ready' vẫn có thể hiển thị status_group chuẩn)
-    ui_status = "pending" if task.status == "ready" else ("running" if task.status == "verifying" else task.status)
     workflow_status = map_workflow_status(task, latest_run)
+    ui_status = task_ui_status(task, latest_run)
     failure_info = extract_failure_info(latest_run)
-    if workflow_status == "TODO" and ui_status == "failed":
-        ui_status = "pending"
     return {
         "task_id": task.task_id,
         "id": task.cluster_id,  # giữ `id` tương thích ngược cho các liên kết theo cluster_id
@@ -687,7 +718,7 @@ def extract_verification_matrix(run: dict[str, Any], runs_dir: Path = Path("data
             )
 
     pr_info = s4_det.get("pr") or {}
-    self_healed = len(attempts_structured) > 1 or len(raw_attempts) > 1
+    self_healed = was_self_healed(run)
     return {
         "run_id": run_id,
         "cluster_id": run.get("cluster_id"),

@@ -20,7 +20,7 @@ from app.constrained_runner.agents import (
     load_agent_settings,
 )
 from app.constrained_runner.isolation import run_agent
-from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES
+from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, was_self_healed
 from app.hardening.rules_manager import (
     CustomAuditRule,
     DiffRule,
@@ -96,7 +96,7 @@ def _extract_run_digest(raw: dict[str, Any]) -> dict[str, Any]:
         "pr_url": raw.get("pr_url") or pr_info.get("pr_url"),
         "commit_sha": pr_info.get("commit_sha"),
         "attempts_count": len(attempts),
-        "self_healed": len(attempts) > 1,
+        "self_healed": was_self_healed(raw),
         "changed_files": list(s4_details.get("changed_files") or []),
         "diff_violations": list(s4_details.get("diff_violations") or s4_details.get("violations") or []),
         "verifier_passed": ver_agent.get("passed"),

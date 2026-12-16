@@ -16,7 +16,7 @@ from app.config_files import editing_config
 from app.analyzer.source_mapper import build_diagnosis_report
 from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, classify_run_status
 from app.db.database import get_db, init_db
-from app.db.task_lifecycle import task_dispatch_blocked
+from app.db.task_lifecycle import effective_task_ui_status, task_dispatch_blocked
 from app.db.models import IssueModel, ProjectModel, TaskModel
 
 
@@ -544,7 +544,7 @@ def update_wakeup_schedule_api(payload: dict = Body(default_factory=dict)):
 def get_environment_rules_api():
     from app.hardening import load_environment_rules
 
-    return load_environment_rules().entries_at(None).model_dump(mode="json", exclude_none=True)
+    return load_environment_rules().model_dump(mode="json", exclude_none=True)
 
 
 @app.post("/api/hardening/rules")
@@ -776,7 +776,10 @@ def _build_trend_7d(
             target[key] = stamp
 
     for task in tasks:
-        keep_earliest(created, task_key(task.project_key, task.cluster_id), task.created_at)
+        key = task_key(task.project_key, task.cluster_id)
+        keep_earliest(created, key, task.created_at)
+        if task.raw_status == "DONE":
+            keep_earliest(completed, key, task.manual_workflow_at)
     durable_keys = set(created)
     for cluster in clusters or []:
         key = task_key(cluster.get("project_key"), cluster.get("cluster_id"))
@@ -832,6 +835,23 @@ def _project_sources_labels(proj_cfg: dict) -> list[str]:
     return labels or ["Crashlytics"]
 
 
+def _unique_created_prs(runs: list[dict]) -> list[dict]:
+    result = {}
+    for run in runs:  # newest first
+        if run.get("dry_run"):
+            continue
+        value = str(run.get("pr_url") or "").strip()
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or not parsed.path.strip("/"):
+                continue
+        except ValueError:
+            continue
+        key = (parsed.netloc.lower(), parsed.path.rstrip("/"))
+        result.setdefault(key, run)
+    return list(result.values())
+
+
 @app.get("/api/dashboard/overview")
 def get_dashboard_overview_api(
     project_key: Optional[str] = Query(default=None),
@@ -860,46 +880,22 @@ def get_dashboard_overview_api(
         if cid and (pkey, cid) not in latest_run_by_cluster:
             latest_run_by_cluster[(pkey, cid)] = r
 
-    # Filter for Task Status Donut (optional project_key)
-    filtered_clusters = [c for c in clusters if not project_key or c.get("project_key") == project_key]
-    filtered_runs = [r for r in runs if not project_key or r.get("project_key") == project_key]
-
-    status_counts = {"completed": 0, "preview": 0, "running": 0, "pending": 0, "failed": 0}
-    seen_cids: set[tuple[str, str]] = set()
-    for c in filtered_clusters:
-        cid = c.get("cluster_id")
-        pkey = str(c.get("project_key") or "")
-        seen_cids.add((pkey, cid))
-        r = latest_run_by_cluster.get((pkey, cid))
-        if r:
-            status_counts[classify_run_status(_run_status(r))] += 1
-        else:
-            status_counts["pending"] += 1
-    # Runs whose cluster is no longer in buffer
-    for r in filtered_runs:
-        cid = r.get("cluster_id")
-        pkey = str(r.get("project_key") or "")
-        if cid and (pkey, cid) not in seen_cids:
-            seen_cids.add((pkey, cid))
-            status_counts[classify_run_status(_run_status(r))] += 1
-
-    # Global totals (across all projects)
-    all_status = {"completed": 0, "preview": 0, "running": 0, "pending": 0, "failed": 0}
-    all_seen: set[tuple[str, str]] = set()
-    for c in clusters:
-        cid = c.get("cluster_id")
-        pkey = str(c.get("project_key") or "")
-        all_seen.add((pkey, cid))
-        r = latest_run_by_cluster.get((pkey, cid))
-        all_status[classify_run_status(_run_status(r)) if r else "pending"] += 1
-    for r in runs:
-        cid = r.get("cluster_id")
-        pkey = str(r.get("project_key") or "")
-        if cid and (pkey, cid) not in all_seen:
-            all_seen.add((pkey, cid))
-            all_status[classify_run_status(_run_status(r))] += 1
-
-    prs_created = sum(1 for r in runs if r.get("pr_url"))
+    task_models = db.query(TaskModel).all()
+    stored_tasks = {(task.project_key, task.cluster_id): task for task in task_models}
+    relevant = set(stored_tasks) | set(latest_run_by_cluster) | {
+        (c["project_key"], c["cluster_id"]) for c in clusters if c.get("cluster_id")
+    }
+    configured_keys = {p["key"] for p in cfg_projects}
+    all_status = dict.fromkeys(("completed", "preview", "running", "pending", "failed", "inactive"), 0)
+    counts_by_project = {key: all_status.copy() for key in configured_keys}
+    for key in relevant:
+        if key[0] not in counts_by_project:
+            continue
+        status = effective_task_ui_status(stored_tasks.get(key), latest_run_by_cluster.get(key))
+        all_status[status] += 1
+        counts_by_project[key[0]][status] += 1
+    status_counts = counts_by_project.get(project_key, dict.fromkeys(all_status, 0)) if project_key else all_status
+    prs_created = len(_unique_created_prs([r for r in runs if r.get("project_key") in configured_keys]))
     total_tasks_all = sum(all_status.values())
     total_tasks_filtered = sum(status_counts.values())
 
@@ -909,38 +905,11 @@ def get_dashboard_overview_api(
     for p in cfg_projects:
         pkey = p["key"]
         db_p = db_projects.get(pkey)
-        p_clusters = [c for c in clusters if c.get("project_key") == pkey]
         p_runs = [r for r in runs if r.get("project_key") == pkey]
         p_issues = [i for i in issues if i.project_key == pkey]
-        p_seen = set()
-        p_completed = 0
-        p_running = 0
-        p_failed = 0
-        for c in p_clusters:
-            cid = c.get("cluster_id")
-            p_seen.add(cid)
-            r = latest_run_by_cluster.get((pkey, cid))
-            if r:
-                cls = classify_run_status(_run_status(r))
-                if cls == "completed":
-                    p_completed += 1
-                elif cls == "running":
-                    p_running += 1
-                elif cls == "failed":
-                    p_failed += 1
-        for r in p_runs:
-            cid = r.get("cluster_id")
-            if cid and cid not in p_seen:
-                p_seen.add(cid)
-                cls = classify_run_status(_run_status(r))
-                if cls == "completed":
-                    p_completed += 1
-                elif cls == "running":
-                    p_running += 1
-                elif cls == "failed":
-                    p_failed += 1
-
-        p_total = len(p_seen)
+        p_counts = counts_by_project[pkey]
+        p_completed, p_running, p_failed = (p_counts[k] for k in ("completed", "running", "failed"))
+        p_total = sum(p_counts.values())
         progress_pct = round((p_completed / p_total) * 100) if p_total > 0 else 0
         repo = str(p.get("repository_path") or "")
         git_info = inspect_git_repository(repo)
@@ -983,7 +952,7 @@ def get_dashboard_overview_api(
                 "issues_count": len(p_issues),
                 "completed_count": p_completed,
                 "failed_count": p_failed,
-                "prs_count": sum(1 for r in p_runs if r.get("pr_url")),
+                "prs_count": len(_unique_created_prs(p_runs)),
                 "progress_pct": progress_pct,
                 "status": p_status,
                 "last_cycle_at": last_cycle,
@@ -999,7 +968,7 @@ def get_dashboard_overview_api(
         pkey = r.get("project_key") or ""
         pname = name_map.get(pkey, pkey)
         ts = _run_timestamp(r)
-        if r.get("pr_url"):
+        if _unique_created_prs([r]):
             activity.append(
                 {
                     "kind": "pr",
@@ -1071,7 +1040,12 @@ def get_dashboard_overview_api(
         "processing_flow": _compute_pipeline_steps_state(runs[0] if runs else None, len(clusters) > 0),
         "projects_overview": projects_overview,
         "recent_activity": activity[:6],
-        "trend_7d": _build_trend_7d(db.query(TaskModel).all(), runs, project_key=project_key, clusters=clusters),
+        "trend_7d": _build_trend_7d(
+            [t for t in task_models if t.project_key in configured_keys],
+            [r for r in runs if r.get("project_key") in configured_keys],
+            project_key=project_key,
+            clusters=[c for c in clusters if c.get("project_key") in configured_keys],
+        ),
         "failed_tasks": failed_tasks[:8],
         "workers": {
             "running": len(active_runs) + (1 if sync_info.get("running") else 0),
@@ -1177,7 +1151,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     # Sắp xếp Task Queue theo mức ưu tiên (High -> Medium -> Low) và điểm tác động
     prio_rank = {"high": 0, "medium": 1, "low": 2}
-    status_rank = {"running": 0, "failed": 1, "pending": 2, "preview": 3, "completed": 4, "skipped": 5}
+    status_rank = {"running": 0, "failed": 1, "pending": 2, "preview": 3, "completed": 4, "skipped": 5, "inactive": 5}
     task_queue = sorted(
         recent_tasks,
         key=lambda item: (
@@ -1256,14 +1230,10 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
     }
 
     # --- Verifications Center (Giai đoạn 4) ---
-    prs = []
-    seen_pr_cids: set[str] = set()
+    prs = _unique_created_prs(runs)
     verif_rows: list[dict] = []
     for r in runs:
         cid = str(r.get("cluster_id") or r.get("run_id") or "")
-        if (r.get("pr_url") or r.get("status_group") in {"completed", "preview"}) and cid not in seen_pr_cids:
-            seen_pr_cids.add(cid)
-            prs.append(r)
         vm = r["verification"]
         t_obj = task_by_cluster.get(str(r.get("cluster_id") or ""))
         verif_rows.append(
@@ -1622,9 +1592,11 @@ def update_task_api(task_ref: str, payload: dict = Body(default_factory=dict), d
         }
         task.status = wf_to_internal[wf]
         task.raw_status = wf
+        task.manual_workflow_at = datetime.now(timezone.utc)
     elif "status" in payload and payload["status"] in ("ready", "skipped"):
         task.status = payload["status"]
         task.raw_status = payload["status"].upper()
+        task.manual_workflow_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(task)
     return {"saved": True, "task": serialize_task(task)}

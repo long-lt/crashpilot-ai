@@ -42,6 +42,9 @@ def init_db():
                               ("provider_issue_id", "VARCHAR(150)")):
             if name not in columns:
                 conn.exec_driver_sql(f"ALTER TABLE issues ADD COLUMN {name} {storage}")
+        task_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(tasks)")}
+        if "manual_workflow_at" not in task_columns:
+            conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN manual_workflow_at DATETIME")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_issues_project ON issues(project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_details_issue ON crash_details(issue_id, project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_project ON tasks(project_key)")

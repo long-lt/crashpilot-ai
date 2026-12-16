@@ -147,7 +147,7 @@ async def sync_crashlytics(
 
                     ready = await extractor.wait_for_crashlytics_ready(timeout_ms=25000)
                     if not ready:
-                        print("Warning: Crashlytics dashboard took too long or table not detected.")
+                        raise RuntimeError("Crashlytics dashboard did not become ready; previous results retained.")
 
                     list_page_url = page.url
                     app_id, source_scope = _browser_source_scope(list_page_url)

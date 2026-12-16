@@ -102,6 +102,7 @@ class TaskModel(Base):
     category = Column(String(50), default="other")
     priority = Column(String(20), default="medium")  # high | medium | low
     priority_manual = Column(Boolean, default=False)
+    manual_workflow_at = Column(DateTime, nullable=True)
     specialist = Column(String(50), default="bug_fix")  # bug_fix | performance | code_gardening | experimental
     status = Column(String(40), default="ready")  # ready | running | verifying | completed | preview | failed | skipped
     raw_status = Column(String(80), default="READY")
