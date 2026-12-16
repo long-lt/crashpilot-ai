@@ -3719,7 +3719,8 @@
         if (s4.status === "running") return "IN_PROGRESS";
         if (s4.status === "passed") {
           const raw = String(task?.raw_status || task?.latest_run?.overall_status || "").toUpperCase();
-          if (raw === "AUTO_MERGED" || raw === "VERIFIED_NO_CHANGES" || raw === "PR_CLOSED") return "DONE";
+          if (raw === "PR_CLOSED") return "BLOCKED";
+          if (raw === "AUTO_MERGED" || raw === "VERIFIED_NO_CHANGES") return "DONE";
           return "IN_REVIEW";
         }
       }
@@ -3851,6 +3852,7 @@
             </div>
             <button type="button" class="btn btn-sm btn-primary" id="pd-discover-btn" ${pd.project?.enabled === false ? "disabled" : ""}>↻ ${esc(vi ? "Scan Now (GĐ 1+2)" : "Scan Now")}</button>
           </div>
+          ${disc.status === "error" ? `<p class="card-sub">${esc(vi ? "Đồng bộ Firebase lỗi. Lần thành công gần nhất" : "Firebase sync failed. Last success")} · ${esc(disc.last_synced_at ? fmtTime(disc.last_synced_at) : "—")}</p>` : ""}
           <div class="discovery-grid">
             <div class="disc-cell"><div class="disc-lbl">Last Scan</div><div class="disc-val">${esc(fmtTime(disc.last_scan))}</div></div>
             <div class="disc-cell"><div class="disc-lbl">Next Scan</div><div class="disc-val">${esc(disc.next_scan ? fmtTime(disc.next_scan) : (pd.project?.enabled ? fmtInterval(disc.scan_interval_minutes || pd.project?.scan_interval_minutes) : (vi ? "Đang tắt" : "Off")))}</div></div>
@@ -5387,7 +5389,9 @@
         discoverBtn.disabled = true;
         try {
           const res = await api(`/api/projects/${encodeURIComponent(pd.project.key)}/discover`, { method: "POST" });
-          showToast(state.lang === "vi"
+          if (res.sync_failed) {
+            showToast(state.lang === "vi" ? "Đồng bộ Firebase lỗi. Đã giữ dữ liệu cũ và quét các nguồn còn lại." : "Firebase sync failed. Cached events were preserved and other sources were scanned.");
+          } else showToast(state.lang === "vi"
             ? `Discovery hoàn tất: ${res.events_collected} sự kiện → ${res.clusters_detected} cụm → ${res.tasks_count} task.`
             : `Discovery done: ${res.events_collected} events → ${res.clusters_detected} clusters → ${res.tasks_count} tasks.`);
           await refreshData();

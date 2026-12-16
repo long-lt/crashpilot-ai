@@ -279,6 +279,14 @@ def execute_cluster_cli(cluster_id: str, repo_path: str | None = None, apply_cha
         print(f"Không tìm thấy cluster '{cluster_id}'. Chạy 'python -m app.main clusters' để xem danh sách.")
         sys.exit(1)
 
+    from app.db.models import TaskModel
+    from app.db.task_lifecycle import task_dispatch_blocked
+
+    init_db()
+    with SessionLocal() as db:
+        task = db.query(TaskModel).filter_by(project_key=cluster.project_key, cluster_id=cluster.cluster_id).first()
+        if task_dispatch_blocked(task):
+            raise SystemExit("Hãy mở lại tác vụ trước khi chạy.")
     resolved_repo = repo_path
     if not resolved_repo:
         for p in load_projects():
@@ -484,10 +492,9 @@ def main():
     elif args.command == "retry-task":
         import sys
         from pathlib import Path
-        from app.db.database import get_db
         from app.db.models import TaskModel
         from app.context_collector import EventBufferQueue
-        from app.context_collector.base import EventCluster
+        from app.db.task_lifecycle import task_dispatch_blocked
         from app.constrained_runner import ConstrainedFourStepRunner, ConstraintConfig
         from app.config import load_all_projects
         from app.db.database import SessionLocal
@@ -502,33 +509,18 @@ def main():
                 print(f"Lỗi: Không tìm thấy task '{args.task_ref}' trong cơ sở dữ liệu.")
                 sys.exit(1)
 
-            cluster = None
-            queue = EventBufferQueue()
-            clusters = {c.cluster_id: c for c in queue.load()}
-            if task.cluster_id:
-                cluster = clusters.get(task.cluster_id)
-
-            if not cluster and task.latest_run_id:
-                run_dir = Path("data/runs") / str(task.latest_run_id)
-                cev = run_dir / "cluster_events.json"
-                if cev.is_file():
-                    try:
-                        cluster = EventCluster.model_validate_json(cev.read_text(encoding="utf-8"))
-                    except Exception:
-                        cluster = None
-
-            if not cluster:
-                # Nếu cluster không có trong file events, tạo một cluster tối thiểu từ thông tin của task
-                cluster = EventCluster(
-                    cluster_id=task.cluster_id or f"cls_{task.task_id}",
-                    project_key=task.project_key,
-                    events=[],
-                    title=task.title or task.task_id,
-                )
+            if task_dispatch_blocked(task):
+                raise SystemExit("Hãy mở lại tác vụ trước khi chạy.")
+            run_dir = Path("data/runs") / task.latest_run_id if task.latest_run_id else None
+            cluster = EventBufferQueue().retry_cluster(task.project_key, task.cluster_id, run_dir)
+            if cluster is None:
+                raise SystemExit("Không đủ ngữ cảnh để chạy lại. Hãy quét lại tác vụ.")
 
             from app.constrained_runner.models import RuntimeVerifierConfig
 
             project_cfg = next((p for p in load_all_projects() if p.get("key") == task.project_key), {})
+            if not project_cfg.get("enabled", False):
+                raise SystemExit("Dự án đang tắt.")
             exec_cfg = project_cfg.get("execution", {})
             repo_path = project_cfg.get("repository_path")
             rv_raw = exec_cfg.get("runtime_verifier")

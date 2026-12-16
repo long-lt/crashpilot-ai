@@ -192,62 +192,50 @@ class ConstrainedFourStepRunner:
         task_id: Optional[str] = None,
     ) -> PipelineRunReport:
         """Tiếp tục chạy lại từ đúng bước bị lỗi (3 hoặc 4) trên worktree hiện có thay vì chạy lại từ đầu."""
+        if Path(run_id).name != run_id or run_id in {"", ".", ".."}:
+            raise ValueError("Mã lượt chạy không hợp lệ.")
         artifacts_dir = self.runs_dir / run_id
         report_file = artifacts_dir / "report.json"
         worktree = (artifacts_dir / "worktree").resolve()
         brief_path = artifacts_dir / "brief.md"
-
-        if from_step < 3 or not report_file.is_file():
-            return self.run(cluster, config, task_id=task_id)
-
-        try:
-            prev = PipelineRunReport.model_validate_json(report_file.read_text(encoding="utf-8"))
-        except Exception:
-            return self.run(cluster, config, task_id=task_id)
-
-        prev_steps = {s.step_number: s for s in prev.steps}
-        step1 = prev_steps.get(1)
-        step2 = prev_steps.get(2)
-        if not step1 or not step2 or not brief_path.is_file():
-            return self.run(cluster, config, task_id=task_id)
-
-        # Đảm bảo worktree sẵn sàng: nếu worktree đã bị dọn dẹp trước đó, phục hồi từ branch hoặc base_commit
-        if not worktree.is_dir() and prev.branch_name and config.repository_path:
-            owner = Path(config.repository_path).expanduser()
-            if owner.is_dir():
-                worktree.parent.mkdir(parents=True, exist_ok=True)
-                res = subprocess.run(
-                    ["git", "worktree", "add", str(worktree), prev.branch_name],
-                    cwd=owner,
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode == 0:
-                    bootstrap_flutter_worktree(owner, worktree)
-                else:
-                    base = step1.details.get("base_commit")
-                    if base:
-                        res2 = subprocess.run(
-                            ["git", "worktree", "add", "-b", prev.branch_name, str(worktree), base],
-                            cwd=owner,
-                            capture_output=True,
-                            text=True,
-                        )
-                        if res2.returncode == 0:
-                            bootstrap_flutter_worktree(owner, worktree)
-                            patch_file = artifacts_dir / "verified.patch"
-                            if patch_file.is_file() and patch_file.stat().st_size > 0:
-                                subprocess.run(
-                                    ["git", "apply", "--whitespace=nowarn", str(patch_file.resolve())],
-                                    cwd=worktree,
-                                    capture_output=True,
-                                )
-
-        if not worktree.is_dir():
+        if from_step < 3 or config.dry_run or not report_file.is_file():
             return self.run(cluster, config, task_id=task_id)
 
         with (artifacts_dir / "run.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            prev = PipelineRunReport.model_validate_json(report_file.read_bytes())
+            if (prev.run_id != run_id or prev.project_key != cluster.project_key
+                    or prev.cluster_id != cluster.cluster_id or prev.dry_run
+                    or prev.repository_path != config.repository_path
+                    or (task_id and prev.task_id and task_id != prev.task_id)):
+                raise ValueError("Lượt chạy không khớp với tác vụ, dự án hoặc chế độ thực thi.")
+            prev_steps = {step.step_number: step for step in prev.steps}
+            step1, step2 = prev_steps.get(1), prev_steps.get(2)
+            if not step1 or not step2 or not brief_path.is_file():
+                return self.run(cluster, config, task_id=task_id)
+            if prev.overall_status in {"CHECKLIST_UPDATE_PENDING", "CHECKLIST_UPDATE_FAILED"}:
+                return self.finish_checklist(cluster, prev)
+
+            try:
+                if config.base_branch != step1.details.get("base_branch"):
+                    raise ValueError("Nhánh cơ sở đã đổi. Hãy chạy lại từ đầu.")
+                if (from_step == 4 and prev.steps[-1].step_number == 4
+                        and not prev.steps[-1].details.get("patch_sha256")):
+                    raise ValueError("Thiếu mã băm bản vá. Hãy chạy lại từ Bước 3.")
+                if not worktree.is_dir():
+                    self._restore_worktree(prev, artifacts_dir, worktree, from_step)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                # Preserve the last patch identity so recovery can be retried safely.
+                failed = StepResult(
+                    step_number=from_step, name="Restore worktree", status=StepStatus.BLOCKED,
+                    summary=f"Không khôi phục được bản sửa: {exc}",
+                    details=prev_steps[from_step].details if from_step in prev_steps else {},
+                )
+                prev.steps = [step for step in prev.steps if step.step_number < from_step] + [failed]
+                prev.overall_status = "BLOCKED"
+                prev.current_step = prev.current_step_name = None
+                return self._save_report(prev)
+
             return self._resume_locked(
                 prev=prev,
                 step1=step1,
@@ -261,6 +249,65 @@ class ConstrainedFourStepRunner:
                 brief_path=brief_path,
                 task_id=task_id or prev.task_id,
             )
+
+    @staticmethod
+    def _restore_worktree(
+        report: PipelineRunReport, folder: Path, worktree: Path, from_step: int,
+    ) -> None:
+        owner = Path(report.repository_path).expanduser()
+        branch = report.branch_name
+        base = report.steps[0].details.get("base_commit")
+        if not branch or not base or not owner.is_dir():
+            raise ValueError("Thiếu nhánh hoặc commit cơ sở.")
+        details = report.steps[-1].details
+        digest = details.get("patch_sha256")
+        patch = None
+        if digest and from_step == 4:
+            filename = details.get("attempt_patch_file") or "verified.patch"
+            if not re.fullmatch(r"attempt_[0-9]+[.]patch|verified[.]patch", filename):
+                raise ValueError("Tên bản vá không hợp lệ.")
+            patch = (folder / filename).read_bytes()
+            if hashlib.sha256(patch).hexdigest()[:16] != digest:
+                raise ValueError("Mã băm bản vá không khớp.")
+        elif from_step == 4:
+            raise ValueError("Thiếu bản vá có thể đối chiếu. Hãy chạy lại từ Bước 3.")
+
+        def git(*args, cwd=owner, data=None):
+            return subprocess.run(
+                ["git", *args], cwd=cwd, input=data, capture_output=True,
+                check=True, timeout=60,
+            ).stdout.decode().strip()
+
+        exists = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=owner, timeout=10,
+        ).returncode == 0
+        if exists:
+            if git("rev-parse", f"refs/heads/{branch}") != base:
+                raise ValueError("Nhánh tác vụ không còn ở commit cơ sở.")
+            # A manually removed directory may still have its Git registration.
+            # Only supersede a stale registration for this exact path and branch.
+            entries = git("worktree", "list", "--porcelain").split("\n\n")
+            registered = any(
+                entry.startswith(f"worktree {worktree}\n")
+                and f"branch refs/heads/{branch}" in entry.splitlines()
+                and not any(line.startswith("locked") for line in entry.splitlines())
+                for entry in entries
+            )
+            options = ["--force"] if registered and not worktree.exists() else []
+            git("worktree", "add", *options, str(worktree), branch)
+        else:
+            git("worktree", "add", "-b", branch, str(worktree), base)
+        try:
+            if patch:
+                git("apply", "--index", "--whitespace=nowarn", "-", cwd=worktree, data=patch)
+            bootstrap_error = bootstrap_flutter_worktree(owner, worktree)
+            if bootstrap_error:
+                raise ValueError(bootstrap_error)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Only remove the newly created checkout, never a pre-existing user's worktree.
+            git("worktree", "remove", "--force", str(worktree))
+            raise
 
     def _resume_locked(
         self,
@@ -351,7 +398,12 @@ class ConstrainedFourStepRunner:
         step4, final_status, pr_url, verifier_feedback = self.step_4_verify_and_pr_gate(
             cluster, track, execution_config, branch_name, brief_path, step3, artifacts_dir,
             step1.details.get("base_commit"), attempt_no=attempt_no,
+            expected_patch_sha256=prev.steps[-1].details.get("patch_sha256") if from_step == 4 else None,
         )
+        if from_step == 4 and step4.status != StepStatus.PASSED:
+            for key in ("patch_sha256", "attempt_patch_file"):
+                if prev.steps[-1].details.get(key) and not step4.details.get(key):
+                    step4.details[key] = prev.steps[-1].details[key]
         steps = [step1, step2, step3, step4]
         s4_det = step4.details or {}
         last_att = cumulative_attempts[-1] if cumulative_attempts else {}
@@ -371,9 +423,9 @@ class ConstrainedFourStepRunner:
                 "patch_sha256": s4_det.get("patch_sha256"),
             }
         )
-        return self._finalize(
+        return self._complete_attempt(
             run_id, cluster, track, config, branch_name, final_status, steps, artifacts_dir,
-            pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
+            pr_url, task_id, verification_rounds,
         )
 
     def _run(
@@ -551,30 +603,45 @@ class ConstrainedFourStepRunner:
                 feedback_from_verifier = verifier_feedback
                 continue
 
-            if not config.dry_run and final_status in {"PUSHED_BRANCH", "PR_CREATED", "AUTO_MERGE_REQUESTED", "AUTO_MERGED", "VERIFIED_NO_CHANGES"}:
-                # Git refuses removal if a check left additional work in this checkout.
-                subprocess.run(
-                    ["git", "worktree", "remove", execution_config.repository_path],
-                    cwd=Path(config.repository_path).expanduser(), capture_output=True,
-                )
-            if (not config.dry_run and step4.status == StepStatus.PASSED
-                    and step3.details["attempts"][-1]["executor"].get("exit_code") == 0
-                    and any(event.checklist_item for event in cluster.events)):
-                step4.details["processing_status"] = final_status
-                pending = self._finalize(
-                    run_id, cluster, track, config, branch_name, "CHECKLIST_UPDATE_PENDING",
-                    steps, artifacts_dir, pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
-                )
-                return self.finish_checklist(cluster, pending)
-            return self._finalize(
+            return self._complete_attempt(
                 run_id, cluster, track, config, branch_name, final_status, steps, artifacts_dir,
-                pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
+                pr_url, task_id, verification_rounds,
             )
 
         return self._finalize(
             run_id, cluster, track, config, branch_name, "VERIFICATION_FAILED", steps, artifacts_dir,
             task_id=task_id, verification_rounds=verification_rounds,
         )
+
+    def _complete_attempt(
+        self, run_id: str, cluster: EventCluster, track: AgentTrack, config: ConstraintConfig,
+        branch_name: str | None, final_status: str, steps: list[StepResult], artifacts_dir: Path,
+        pr_url: str | None, task_id: str | None, verification_rounds: list[dict],
+    ) -> PipelineRunReport:
+        """Use the same delivery and checklist rules for initial runs and retries."""
+        step3, step4 = steps[-2:]
+        attempts = step3.details.get("attempts") or []
+        executor = (attempts[-1].get("executor") or {}) if attempts else {}
+        update = (
+            not config.dry_run and step4.status == StepStatus.PASSED
+            and executor.get("exit_code") == 0 and bool(step4.details.get("changed_files"))
+            and any(event.checklist_item for event in cluster.events)
+        )
+        if update:
+            step4.details["processing_status"] = final_status
+        report = self._finalize(
+            run_id, cluster, track, config, branch_name,
+            "CHECKLIST_UPDATE_PENDING" if update else final_status,
+            steps, artifacts_dir, pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
+        )
+        if update:
+            report = self.finish_checklist(cluster, report)
+            if final_status in {"PUSHED_BRANCH", "PR_CREATED", "AUTO_MERGE_REQUESTED", "AUTO_MERGED"}:
+                subprocess.run(
+                    ["git", "worktree", "remove", str((artifacts_dir / "worktree").resolve())],
+                    cwd=Path(config.repository_path).expanduser(), capture_output=True, timeout=30,
+                )
+        return report
 
     # ------------------------------------------------------------------
     # BƯỚC 1: Scope & Constraint Guard
@@ -735,24 +802,13 @@ class ConstrainedFourStepRunner:
         step1: StepResult,
         artifacts_dir: Path,
     ) -> tuple[AgentTrack, str]:
+        cluster_file = artifacts_dir / "cluster_events.json"
+        cluster_file.write_text(cluster.model_dump_json(indent=2), encoding="utf-8")
         agent_settings = self._agent_settings or load_agent_settings()
         if config.dry_run or config.executor_command or not agent_settings.enable_agent_execution:
             step1.details["collector_agent"] = {"executed": False, "skipped_reason": "dry_run hoặc tắt CLI agent"}
             return default_track, ""
 
-        cluster_file = artifacts_dir / "cluster_events.json"
-        cluster_payload = {
-            "cluster_id": cluster.cluster_id,
-            "project_key": cluster.project_key,
-            "title": cluster.title,
-            "category": cluster.category.value,
-            "sources": cluster.sources,
-            "total_impact": cluster.total_impact,
-            "blame_file": cluster.blame_file,
-            "blame_line": cluster.blame_line,
-            "events": [ev.model_dump(mode="json") for ev in cluster.events[:8]],
-        }
-        cluster_file.write_text(json.dumps(cluster_payload, ensure_ascii=False, indent=2), encoding="utf-8")
         prompt = build_collect_triage_prompt(cluster_file)
         candidates = [
             c for c in resolve_step_agents("collect_group", prompt, cluster_file, settings=agent_settings)
@@ -1128,6 +1184,7 @@ class ConstrainedFourStepRunner:
         artifacts_dir: Path,
         base_commit: Optional[str] = None,
         attempt_no: int = 1,
+        expected_patch_sha256: str | None = None,
     ) -> tuple[StepResult, str, Optional[str], str]:
         repo_root = Path(config.repository_path).expanduser()
         env_rules = load_environment_rules()
@@ -1196,6 +1253,12 @@ class ConstrainedFourStepRunner:
         # Lưu patch riêng của từng Attempt để phục vụ đối chiếu và liên kết PR
         diff_bytes = diff_text.encode("utf-8", errors="surrogateescape")
         patch_sha256 = hashlib.sha256(diff_bytes).hexdigest()[:16] if diff_bytes else None
+        if expected_patch_sha256 and patch_sha256 != expected_patch_sha256:
+            return StepResult(
+                step_number=4, name="Independent Verification & PR Gate", status=StepStatus.BLOCKED,
+                summary="Bản vá khác lần thử trước. Hãy chạy lại Bước 3 để kiểm tra thay đổi.",
+                details={"patch_sha256": expected_patch_sha256, "changed_files": changed_files},
+            ), "BLOCKED", None, ""
         attempt_patch_name: Optional[str] = None
         if diff_bytes:
             att_patch = artifacts_dir / f"attempt_{attempt_no}.patch"
@@ -1286,11 +1349,16 @@ class ConstrainedFourStepRunner:
             (not config.dry_run and runtime_outcome.mode == "web_cdp" and not config.runtime_verifier.start_command))
         missing_merge_check = (not config.dry_run and config.auto_merge and
                                not (verification.checks or runtime_outcome.executed))
-        if verification.passed and (missing_runtime or missing_merge_check or not evidence):
+        missing_change = (not config.dry_run and not changed_files
+                          and any(event.checklist_item for event in cluster.events))
+        if verification.passed and (missing_runtime or missing_merge_check or not evidence or missing_change):
             return StepResult(
                 step_number=4, name="Independent Verification & PR Gate", status=StepStatus.BLOCKED,
-                summary="Chưa đủ bằng chứng kiểm định: chưa chạy được kiểm tra bắt buộc.",
-                details={"verify_checks": verification.checks, "runtime_verifier": runtime_outcome.model_dump(),
+                summary=("Chưa có thay đổi cho mục checklist. Hãy kiểm tra lại Bước 3."
+                         if missing_change else "Chưa đủ bằng chứng kiểm định: chưa chạy được kiểm tra bắt buộc."),
+                details={"attempt_patch_file": attempt_patch_name, "patch_sha256": patch_sha256,
+                         "changed_files": changed_files, "verify_checks": verification.checks,
+                         "runtime_verifier": runtime_outcome.model_dump(),
                          "verifier_agent": verifier_outcome.model_dump()},
             ), "VERIFICATION_INSUFFICIENT", None, ""
 
@@ -1396,6 +1464,8 @@ class ConstrainedFourStepRunner:
                         summary=f"Kiểm định đạt chuẩn nhưng bước tạo PR gặp lỗi: {pr_out.error}",
                         details={
                             "changed_files": changed_files,
+                            "attempt_patch_file": attempt_patch_name,
+                            "patch_sha256": patch_sha256,
                             "pr_body_path": str(pr_body_path),
                             "verify_checks": verification.checks,
                             "runtime_verifier": runtime_outcome.model_dump(),
@@ -1591,6 +1661,7 @@ class ConstrainedFourStepRunner:
                 "FAILED",
                 "BLOCKED",
                 "VERIFICATION_FAILED",
+                "VERIFICATION_INSUFFICIENT",
                 "DIFF_CHECK_FAILED",
                 "ANALYSIS_FAILED",
                 "TESTS_FAILED",

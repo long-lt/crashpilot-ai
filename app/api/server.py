@@ -16,6 +16,7 @@ from app.config_files import editing_config
 from app.analyzer.source_mapper import build_diagnosis_report
 from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, classify_run_status
 from app.db.database import get_db, init_db
+from app.db.task_lifecycle import task_dispatch_blocked
 from app.db.models import IssueModel, ProjectModel
 
 
@@ -1197,7 +1198,12 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
     events_collected_total = sum(int(c.get("event_count") or len(c.get("events") or [])) for c in clusters)
     sources_labels = _project_sources_labels(proj_cfg)
 
+    last_sync = db_proj.last_synced_at if db_proj else None
+    if last_sync and last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=timezone.utc)
     discovery_status = {
+        "status": last_disc.status if last_disc else None,
+        "last_synced_at": last_sync.isoformat() if last_sync else None,
         "last_scan": last_scan_dt.isoformat() if last_scan_dt else None,
         "next_scan": next_scan_iso,
         "scan_interval_minutes": interval_min,
@@ -1472,12 +1478,11 @@ def get_project_detail_overview_api(project_key: str, db: Session = Depends(get_
 
 
 @app.post("/api/projects/{project_key}/discover")
-def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
-    """Chạy chu trình Discovery & Task Planning (Giai đoạn 1 + 2): thu thập ngữ cảnh & cập nhật Task Queue."""
-    from app.config import load_all_projects, project_sources
-    from app.constrained_runner import ConstrainedFourStepRunner
-    from app.orchestrator import _load_scan_state, _save_scan_state, build_collector_from_projects
-    from app.db.task_lifecycle import sync_tasks_for_project
+async def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
+    """Scan the selected project with the same freshness rules as scheduled discovery."""
+    from app.config import load_all_projects
+    from app.db.models import TaskModel
+    from app.orchestrator import run_autopilot_cycle
 
     proj = next((p for p in load_all_projects() if p["key"] == project_key), None)
     if not proj:
@@ -1485,31 +1490,16 @@ def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
     if not proj.get("enabled", True):
         raise HTTPException(status_code=409, detail="Dự án đang tắt.")
 
-    manager, _ = build_collector_from_projects([proj])
-    collection = manager.collect_all(project_key=project_key)
-    runs = [r.model_dump(mode="json") for r in ConstrainedFourStepRunner().list_runs() if r.project_key == project_key]
-    cls_dicts = [c.model_dump(mode="json") for c in collection.clusters]
-    src_names = [str(s.get("type") or "") for s in project_sources(proj)]
-    tasks = sync_tasks_for_project(
-        db,
-        project_key,
-        cls_dicts,
-        runs,
-        record_discovery=True,
-        events_collected=collection.total_events,
-        sources_labels=src_names,
-    )
-    scan_state_path = Path("data/context_queue/scan_state.json")
-    st = _load_scan_state(scan_state_path)
-    st[project_key] = datetime.now(timezone.utc).isoformat()
-    _save_scan_state(scan_state_path, st)
-
+    result = await run_autopilot_cycle(project_key=project_key, discovery_only=True, db_session=db)
+    collection = result.collection
+    task_count = db.query(TaskModel).filter_by(project_key=project_key).count()
     return {
         "discovered": True,
         "project_key": project_key,
         "events_collected": collection.total_events,
         "clusters_detected": len(collection.clusters),
-        "tasks_count": len(tasks),
+        "tasks_count": task_count,
+        "sync_failed": bool((result.sync_results or {}).get("errors")),
     }
 
 
@@ -1623,10 +1613,14 @@ async def retry_task_from_step_api(
     if not task:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy Task '{task_ref}'")
 
+    if task_dispatch_blocked(task):
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
     pkey = task.project_key
     proj = next((p for p in load_all_projects() if p["key"] == pkey), None)
     if not proj:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án '{pkey}'.")
+    if not proj.get("enabled", False):
+        raise HTTPException(409, "Dự án đang tắt.")
     repo_path = str(proj.get("repository_path") or "").strip()
     if not repo_path or not Path(repo_path).expanduser().is_dir():
         raise HTTPException(
@@ -1636,47 +1630,41 @@ async def retry_task_from_step_api(
 
     runner = ConstrainedFourStepRunner()
     req_run_id = str(payload.get("run_id") or task.latest_run_id or "").strip()
-    latest_run_dict: Optional[dict] = None
-    if req_run_id:
-        rfile = Path("data/runs") / req_run_id / "report.json"
-        if rfile.is_file():
-            latest_run_dict = json.loads(rfile.read_text(encoding="utf-8"))
-    failure = extract_failure_info(latest_run_dict)
-    from_step = int(payload.get("from_step") or (failure["resume_step"] if failure else 1))
-    from app.context_collector.base import EventCluster
+    if req_run_id and (Path(req_run_id).name != req_run_id or req_run_id in {".", ".."}):
+        raise HTTPException(400, "Mã lượt chạy không hợp lệ.")
+    run_dir = runner.runs_dir / req_run_id if req_run_id else None
+    latest_run_dict = None
+    if run_dir is not None:
+        from app.constrained_runner.models import PipelineRunReport
 
-    run_dir = Path("data/runs") / req_run_id if req_run_id else None
-    can_resume = bool(
-        req_run_id
-        and from_step >= 3
-        and run_dir is not None
-        and (run_dir / "brief.md").is_file()
-        and (
-            (run_dir / "worktree").is_dir()
-            or (run_dir / "verified.patch").is_file()
-            or bool((latest_run_dict or {}).get("branch_name"))
-        )
-    )
-
-    cluster = EventBufferQueue().get_cluster(task.cluster_id)
-    if cluster is None and run_dir is not None and (run_dir / "cluster_events.json").is_file():
         try:
-            cluster = EventCluster.model_validate_json((run_dir / "cluster_events.json").read_text(encoding="utf-8"))
-        except Exception:
-            cluster = None
+            previous = PipelineRunReport.model_validate_json((run_dir / "report.json").read_bytes())
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "Thiếu báo cáo hợp lệ. Hãy quét lại tác vụ.") from exc
+        if (previous.run_id != req_run_id or previous.project_key != pkey
+                or previous.cluster_id != task.cluster_id or previous.task_id not in (None, task.task_id)):
+            raise HTTPException(409, "Lượt chạy không thuộc tác vụ này.")
+        latest_run_dict = previous.model_dump(mode="json")
+    failure = extract_failure_info(latest_run_dict)
+    try:
+        from_step = int(payload.get("from_step") or (failure["resume_step"] if failure else 1))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "Bước chạy không hợp lệ.") from exc
+    if from_step not in {1, 2, 3, 4}:
+        raise HTTPException(400, "Bước chạy không hợp lệ.")
+    queue = EventBufferQueue()
+    can_resume = bool(run_dir and from_step >= 3 and (run_dir / "brief.md").is_file()
+                      and latest_run_dict.get("branch_name"))
+    cluster = queue.retry_cluster(pkey, task.cluster_id, run_dir if can_resume else None)
     if cluster is None:
-        cluster = EventCluster(
-            cluster_id=task.cluster_id or f"cls_{task.task_id}",
-            project_key=pkey,
-            events=[],
-            title=task.title or task.task_id,
-        )
+        raise HTTPException(409, "Không đủ ngữ cảnh để chạy lại. Hãy quét lại tác vụ.")
 
     if not can_resume:
-        task.status = "reopened"
-        task.raw_status = "REOPENED"
-        db.commit()
         res = _queue_cycle(pkey, cluster.cluster_id)
+        if res["queued"]:
+            task.status = "reopened"
+            task.raw_status = "REOPENED"
+            db.commit()
         return {**res, "resumed": False, "from_step": 1, "run_id": req_run_id}
 
     from app.constrained_runner.models import RuntimeVerifierConfig
@@ -1699,6 +1687,8 @@ async def retry_task_from_step_api(
         auto_merge=bool(exec_cfg.get("auto_merge", False)),
     )
 
+    if previous.repository_path != repo_path or previous.dry_run != constraint.dry_run:
+        raise HTTPException(409, "Đường dẫn dự án hoặc chế độ chạy đã đổi. Hãy chạy lại từ Bước 1.")
     task.status = "verifying" if from_step == 4 else "running"
     task.raw_status = "IN_REVIEW" if from_step == 4 else "IN_PROGRESS"
     db.commit()
@@ -1760,14 +1750,10 @@ async def execute_filtered_tasks_api(
         .filter(TaskModel.project_key == project_key, TaskModel.cluster_id.in_(valid_ids))
         .all()
     )
-    changed = False
-    for task in tasks:
-        if task.status == "skipped":
-            task.status = "ready"
-            task.raw_status = "READY"
-            changed = True
-    if changed:
-        db.commit()
+    blocked = {task.cluster_id for task in tasks if task_dispatch_blocked(task)}
+    valid_ids = [cid for cid in valid_ids if cid not in blocked]
+    if not valid_ids:
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
 
     res = _queue_cycle(project_key, ",".join(valid_ids))
     return {**res, "cluster_ids": valid_ids, "count": len(valid_ids)}
@@ -1791,10 +1777,10 @@ async def execute_task_api(
     cluster = EventBufferQueue().get_cluster(cid)
     if cluster is None:
         raise HTTPException(status_code=404, detail="Tác vụ không còn trong hàng đợi ngữ cảnh.")
-    if task and task.status == "skipped":
-        task.status = "ready"
-        task.raw_status = "READY"
-        db.commit()
+    if pkey and pkey != cluster.project_key:
+        raise HTTPException(404, "Tác vụ không thuộc dự án này.")
+    if task_dispatch_blocked(task):
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
     return _queue_cycle(pkey or cluster.project_key, cluster.cluster_id)
 
 
@@ -1876,12 +1862,17 @@ def pick_local_path_api(payload: dict = Body(default={})):
 
 
 @app.post("/api/runs/{cluster_id}/retry")
-async def retry_cluster_run_api(cluster_id: str):
+async def retry_cluster_run_api(cluster_id: str, db: Session = Depends(get_db)):
     from app.context_collector import EventBufferQueue
 
     cluster = EventBufferQueue().get_cluster(cluster_id)
     if cluster is None:
         raise HTTPException(404, "Tác vụ không còn trong hàng đợi.")
+    from app.db.models import TaskModel
+
+    task = db.query(TaskModel).filter_by(project_key=cluster.project_key, cluster_id=cluster.cluster_id).first()
+    if task_dispatch_blocked(task):
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
     return _queue_cycle(cluster.project_key, cluster.cluster_id)
 
 

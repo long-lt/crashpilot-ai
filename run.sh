@@ -229,7 +229,8 @@ cmd_cycle() {
         session_rc=0
       else
         log "Phiên Google hết hạn. Chạy ./run.sh login để đăng nhập lại."
-        set -- --skip-browser-sync --limit "$SYNC_LIMIT" "$@"
+        # Do not silently opt into dispatching old Firebase data after a login failure.
+        set -- --limit "$SYNC_LIMIT" "$@"
       fi
     fi
     echo running_cycle >&3

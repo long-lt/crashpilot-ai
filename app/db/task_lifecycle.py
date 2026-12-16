@@ -179,7 +179,11 @@ def extract_failure_info(
     run_id = str(latest_run.get("run_id") or "")
     art_dir = runs_dir / run_id if run_id else None
     worktree_ok = bool(art_dir and (art_dir / "worktree").is_dir())
-    can_resume = bool(run_id and step_num >= 3 and worktree_ok)
+    # Step 4 can restore a recorded attempt from disk even after checkout cleanup.
+    can_restore = (step_num == 4 and det.get("patch_sha256")
+                   and latest_run.get("overall_status") != "PR_CLOSED")
+    retry_checklist = latest_run.get("overall_status") in {"CHECKLIST_UPDATE_FAILED", "CHECKLIST_UPDATE_PENDING"}
+    can_resume = bool(run_id and step_num >= 3 and (worktree_ok or can_restore or retry_checklist))
 
     return {
         "step_number": step_num,
@@ -191,6 +195,14 @@ def extract_failure_info(
         "can_resume": can_resume,
         "resume_step": step_num if can_resume else 1,
     }
+
+
+def task_dispatch_blocked(task: TaskModel | None) -> bool:
+    """A user must explicitly reopen a paused, cancelled or manually completed task."""
+    return task is not None and (
+        task.status in {"skipped", "cancelled", "on_hold"}
+        or task.raw_status in {"ON_HOLD", "CANCELLED", "DONE"}
+    )
 
 
 def map_workflow_status(
@@ -220,7 +232,7 @@ def map_workflow_status(
         "DRY_RUN_VERIFIED",
     }:
         return "IN_REVIEW"
-    if st == "completed" or raw in {"AUTO_MERGED", "VERIFIED_NO_CHANGES", "PR_CLOSED"}:
+    if st == "completed" or raw in {"AUTO_MERGED", "VERIFIED_NO_CHANGES"}:
         return "DONE"
     if st == "failed":
         if _is_missing_repo_run(latest_run):
@@ -236,6 +248,8 @@ def derive_task_status_from_run(run: Optional[dict[str, Any]]) -> tuple[str, str
     if _is_missing_repo_run(run):
         return "ready", "TODO"
     raw = _run_effective_status(run)
+    if raw in {"PR_CREATED", "AUTO_MERGE_REQUESTED"}:
+        return "verifying", raw
     group = classify_run_status(raw)
     if group == "running":
         cur_step = run.get("current_step")
@@ -260,6 +274,7 @@ def sync_tasks_for_project(
     record_discovery: bool = False,
     events_collected: Optional[int] = None,
     sources_labels: Optional[list[str]] = None,
+    discovery_status: str = "ok",
 ) -> list[TaskModel]:
     """Đồng bộ idempotent EventCluster + lịch sử Run vào bảng `tasks` (chống trùng lặp)."""
     next_num = _next_task_number(db)
@@ -340,7 +355,7 @@ def sync_tasks_for_project(
             if not task.priority_manual:
                 _set_if_changed(task, "priority", prio)
             _set_if_changed(task, "specialist", spec)
-            if task.status != "skipped" or has_newer_run:
+            if not task_dispatch_blocked(task) and (task.status != "reopened" or has_newer_run):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
             _set_if_changed(task, "sources_json", json.dumps(src_labels, ensure_ascii=False))
@@ -410,7 +425,7 @@ def sync_tasks_for_project(
         task = by_cluster.get((pk, cid)) or by_dedup.get(dedup_key)
         if task:
             has_newer_run = bool(latest_rid and latest_rid != str(task.latest_run_id or ""))
-            if task.status != "skipped" or has_newer_run:
+            if not task_dispatch_blocked(task) and (task.status != "reopened" or has_newer_run):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
             _set_if_changed(task, "specialist", spec)
@@ -466,7 +481,7 @@ def sync_tasks_for_project(
                 clusters_detected=len(proj_clusters),
                 tasks_created=created_cnt,
                 tasks_updated=updated_cnt,
-                status="ok",
+                status=discovery_status,
                 created_at=now,
             )
         )

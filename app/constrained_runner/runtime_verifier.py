@@ -279,48 +279,44 @@ def _run_ios_simulator_smoke(
         outputs.append(f"[xcrun simctl launch {bundle_id}] FAIL: {launch_out[-600:]}")
         return
 
-    m_pid = re.search(r":\s*(\d+)", launch_out)
+    m_pid = re.search(rf"(?m)^{re.escape(bundle_id)}:[ \t]*([1-9]\d*)[ \t]*$", launch_out)
     app_pid = int(m_pid.group(1)) if m_pid else None
-
-    # Đợi app khởi động và render trên iOS Simulator
-    time.sleep(4.0)
-
-    alive = True
-    if app_pid:
+    try:
+        if app_pid is None:
+            outcome.passed = False
+            outputs.append(f"[iOS Simulator] FAIL: Không xác định được PID của {bundle_id}.")
+            return
+        time.sleep(4.0)
         try:
             os.kill(app_pid, 0)
-        except OSError:
-            alive = False
+        except (OSError, OverflowError):
+            outcome.passed = False
+            outputs.append(f"[iOS Simulator] FAIL: {bundle_id} (PID {app_pid}) đã dừng sau khi mở.")
+            return
 
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    shot_path = artifacts_dir / "runtime_4b_ios_simulator.png"
-    shot_res = subprocess.run(
-        [xcrun, "simctl", "io", device_id, "screenshot", str(shot_path)],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    if shot_res.returncode == 0 and shot_path.is_file():
-        outcome.screenshot_path = str(shot_path)
-
-    # Dừng app gọn gàng sau khi kiểm tra
-    subprocess.run(
-        [xcrun, "simctl", "terminate", device_id, bundle_id],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-
-    if not alive:
-        outcome.passed = False
-        outputs.append(
-            f"[iOS Simulator Smoke] FAIL: App {bundle_id} (PID {app_pid}) bị thoát/crash trong 4 giây đầu sau khi mở."
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        shot_path = artifacts_dir / "runtime_4b_ios_simulator.png"
+        shot_res = subprocess.run(
+            [xcrun, "simctl", "io", device_id, "screenshot", str(shot_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
         )
-    else:
-        outputs.append(
-            f"[iOS Simulator Smoke] PASS: Đã build, cài đặt và mở {bundle_id} (PID {app_pid}) "
-            f"ổn định trên Simulator {device_id} (không crash khi khởi động)."
+        if shot_res.returncode == 0 and shot_path.is_file():
+            outcome.screenshot_path = str(shot_path)
+
+    finally:
+        subprocess.run(
+            [xcrun, "simctl", "terminate", device_id, bundle_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
+
+    outputs.append(
+        f"[iOS Simulator Smoke] PASS: Đã build, cài đặt và mở {bundle_id} (PID {app_pid}) "
+        f"ổn định trên Simulator {device_id} (không crash khi khởi động)."
+    )
 
 
 def _run_flutter_mobile(
@@ -410,7 +406,14 @@ def run_runtime_verifier(
         return RuntimeVerifyOutcome(executed=False, mode="disabled", passed=True, skipped_reason="runtime_verifier chưa bật")
 
     if cfg.mode == "flutter_mobile":
-        return _run_flutter_mobile(repo_root, cfg, artifacts_dir)
+        try:
+            return _run_flutter_mobile(repo_root, cfg, artifacts_dir)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            reason = f"Kiểm định mobile thất bại: {exc}"
+            return RuntimeVerifyOutcome(
+                executed=False, mode=cfg.mode, passed=False, skipped_reason=reason,
+                mobile_output=reason,
+            )
 
     # Chạy Playwright async trên thread riêng để an toàn khi gọi bên trong asyncio event loop
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:

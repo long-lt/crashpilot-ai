@@ -99,3 +99,19 @@ class EventBufferQueue:
         aliases = self.history_aliases(clusters)
         legacy = [c for c in clusters if aliases.get((c.project_key, cluster_id)) == c.cluster_id]
         return legacy[0] if len(legacy) == 1 else None
+
+    def retry_cluster(
+        self, project_key: str, cluster_id: str, run_dir: Path | None,
+    ) -> EventCluster | None:
+        """Never synthesize an executable task from just its title."""
+        cluster = self.get_cluster(cluster_id)
+        if cluster is None and run_dir is not None:
+            try:
+                cluster = EventCluster.model_validate_json((run_dir / "cluster_events.json").read_bytes())
+            except (OSError, ValueError):
+                return None
+        if cluster is None or (cluster.project_key, cluster.cluster_id) != (project_key, cluster_id):
+            return None
+        if not cluster.events or any(event.project_key != project_key for event in cluster.events):
+            return None
+        return cluster

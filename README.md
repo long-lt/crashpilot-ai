@@ -68,4 +68,28 @@ an input source failure exits with status 3 and preserves that source’s last g
 
 Each executor receives a temporary home, a private Git index and write access to its task worktree. The verifier reads the complete patch at `CRASHPILOT_DIFF_PATH` and has read-only access to the worktree. Checks and agents run without the desktop session's credentials. An agent profile can explicitly name required environment variables in `credential_env`. A network-backed CLI can use an operator-managed HTTP(S) proxy via `loopback_proxy_port`; the profile can connect only to that local port. Configure the proxy to allow the required provider. Authentication stored in the user's normal home is outside the agent's scope.
 
+**Live migration.** CLI agents now start offline with a fresh profile. If you previously
+relied on an interactive CLI login, set the names of the provider's automation secrets
+in `credential_env` and the port of an operator-managed proxy in `loopback_proxy_port`
+in the matching profile in `config/agents.yaml`. Supply secret values through the
+launching environment. Keep secret values out of YAML. Use the agent test button
+before enabling Live. A CLI that requires interactive Keychain access or unrestricted
+outbound connections will need a compatible automation profile.
+
+### Retry and task state
+
+- Reopen a cancelled, held or manually completed task before running it again.
+- Automatic cycles retain the queue of projects outside the scan. A failed Firebase
+  sync leaves cached events visible without dispatching them in that cycle.
+- A retry of step 4 must verify the original patch. If its identity cannot be
+  established, run step 3 again. An empty patch leaves the source checkbox open.
+- A PR awaiting merge stays in review. A PR closed without merge is blocked.
+
+### Regression checks
+
+Install development dependencies with `python -m pip install -e '.[dev]'` and run
+`python -m pytest -q`. The tests create disposable Git repositories and databases.
+They do not publish branches or contact Firebase. Native sandbox enforcement
+checks require macOS.
+
 Project execution settings accept `protected_branches` (shell-style branch patterns). Protected base branches permit PR creation and require manual merge. The default protects `main`, `master` and `production`. Preview uses the current working files as its baseline, so the verification diff shows changes produced during the preview.

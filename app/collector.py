@@ -32,6 +32,8 @@ async def sync_crashlytics(
     fetch_details_limit: int = 5,
     headless: bool = True,
     projects_file: str | None = None,
+    *,
+    project_keys: set[str] | None = None,
 ) -> dict:
     """Sync Firebase crashes into the local database."""
     init_db()
@@ -43,6 +45,8 @@ async def sync_crashlytics(
     else:
         projects = all_projects
 
+    if project_keys is not None:
+        projects = [p for p in projects if p["key"] in project_keys]
     projects = [p for p in projects if any(
         s.get("type", "").lower() == "crashlytics" for s in project_sources(p)
     )]
@@ -56,17 +60,21 @@ async def sync_crashlytics(
     finally:
         db.close()
 
-    grouped: dict[str, list[dict]] = {"firebase_cli": [], "api": [], "browser": []}
-    for project in projects:
-        backend = resolve_crashlytics_backend(project, settings)
-        grouped[backend].append(project)
-
     results = {
         "synced_projects": 0,
         "total_issues_found": 0,
         "details_extracted": 0,
         "errors": [],
     }
+
+    grouped: dict[str, list[dict]] = {"firebase_cli": [], "api": [], "browser": []}
+    for project in projects:
+        backend = resolve_crashlytics_backend(project, settings)
+        if (backend != "browser" and not project.get("firebase_project_id")
+                and not project.get("firebase_app_ids") and not get_project_console_urls(project)):
+            results["errors"].append({"project": project["key"], "error": "Missing Firebase source configuration."})
+            continue
+        grouped[backend].append(project)
 
     def _merge(part: dict) -> None:
         results["synced_projects"] += part.get("synced_projects", 0)
@@ -85,10 +93,13 @@ async def sync_crashlytics(
 
     browser_projects = grouped["browser"]
     browser = FirebaseBrowser(settings.browser_profile, headless=headless)
-    page = await browser.start()
+    try:
+        page = await browser.start()
+    except Exception as exc:
+        results["errors"].extend({"project": p["key"], "error": str(exc)} for p in browser_projects)
+        return results
     extractor = CrashlyticsExtractor(page)
 
-    seen_urls: set[str] = set()
     try:
         for project in browser_projects:
             p_key = project["key"]
@@ -96,10 +107,11 @@ async def sync_crashlytics(
                 p_id = project["firebase_project_id"]
                 target_urls = get_project_console_urls(project)
                 if not target_urls:
-                    continue
+                    raise ValueError("Missing Firebase Console URL.")
+                seen_urls: set[str] = set()
                 for platform, url in target_urls:
                     if url in seen_urls:
-                        print(f"\nSkipping '{p_key}' ({platform}): same console_url as a previous target.")
+                        print(f"\nSkipping '{p_key}' ({platform}): duplicate console_url within this project.")
                         continue
                     seen_urls.add(url)
 
@@ -190,6 +202,8 @@ async def sync_crashlytics(
                         finally:
                             db.close()
 
+                if any(err["project"] == p_key for err in results["errors"]):
+                    continue
                 db = SessionLocal()
                 try:
                     update_project_sync_time(db, p_key)

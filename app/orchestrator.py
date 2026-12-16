@@ -176,6 +176,7 @@ async def run_autopilot_cycle(
     # --- GIAI ĐOẠN 1A: Kéo dữ liệu nguồn trực tiếp (Firebase Crashlytics) ---
     sync_results: Optional[dict] = None
     login_required = False
+    failed_crashlytics: dict[str, str] = {}
     if has_crashlytics and not skip_browser_sync and not has_target_clusters:
         print("\n>>> [Giai đoạn 1/3] Đồng bộ nguồn Firebase Crashlytics từ projects.yaml...")
         if len(due_keys) == 1:
@@ -185,16 +186,25 @@ async def run_autopilot_cycle(
         sync_results = await sync_crashlytics(
             projects_file=projects_file,
             project_key=sync_target,
+            project_keys=due_keys,
             fetch_details_limit=fetch_details_limit,
             headless=headless,
         )
         errors = sync_results.get("errors", [])
+        firebase_keys = {
+            p["key"] for p in projects
+            if any(source.get("type", "").lower() == "crashlytics" for source in project_sources(p))
+        }
+        for error in errors:
+            failed_key = error.get("project")
+            for key in ({failed_key} if failed_key in firebase_keys else firebase_keys):
+                failed_crashlytics[key] = str(error.get("error") or "Firebase sync failed")
         if any("login required" in e.get("error", "").lower() for e in errors):
             login_required = True
 
     # --- GIAI ĐOẠN 1B: Thu thập ngữ cảnh mọi nguồn & Gom cụm Pattern ---
     print("\n>>> [Giai đoạn 2/3] Thu thập ngữ cảnh đa nguồn & Gom cụm nguyên nhân gốc...")
-    collection = manager.collect_all(project_key=project_key)
+    collection = manager.collect_all(project_keys=due_keys, failed_crashlytics=failed_crashlytics)
     if has_target_clusters and not any(c.cluster_id in target_cluster_set for c in collection.clusters):
         raise ValueError("Tác vụ đã rời hàng đợi.")
     for st in collection.statuses:
@@ -231,6 +241,7 @@ async def run_autopilot_cycle(
                         c.event_count for c in collection.clusters if c.project_key == pk
                     ),
                     sources_labels=src_names,
+                    discovery_status="error" if pk in failed_crashlytics else "ok",
                 )
                 for t_obj in synced:
                     task_id_by_cluster[(t_obj.project_key, t_obj.cluster_id)] = t_obj.task_id
@@ -252,21 +263,24 @@ async def run_autopilot_cycle(
 
     print("\n>>> [Giai đoạn 3/3] Điều phối tự động qua Quy trình 4 bước (Môi trường ràng buộc)...")
     latest_by_cluster: dict[tuple[str, str], PipelineRunReport] = {}
+    refreshed_merge = False
     consecutive_failures: dict[tuple[str, str], tuple[int, Optional[str]]] = {}
     counting_streak: set[tuple[str, str]] = set()
     blocked_project_repos: set[tuple[str, str]] = set()
     aliases = EventBufferQueue.history_aliases(collection.clusters)
     active_repos = {(p["key"], p.get("repository_path")) for p in projects}
     for prev in existing_runs:
-        if (prev.overall_status == "AUTO_MERGE_REQUESTED" and (prev.project_key, prev.repository_path) in active_repos
+        if (prev.overall_status in {"AUTO_MERGE_REQUESTED", "PR_CREATED"} and (prev.project_key, prev.repository_path) in active_repos
                 and (not has_target_clusters or prev.cluster_id in target_cluster_set)):
+            previous_status = prev.overall_status
             runner.refresh_requested_merge(prev)
+            refreshed_merge |= prev.overall_status != previous_status
         key = (prev.project_key, aliases.get((prev.project_key, prev.cluster_id), prev.cluster_id))
         if key not in latest_by_cluster:
             latest_by_cluster[key] = prev
             counting_streak.add(key)
         if key in counting_streak:
-            if not prev.dry_run and prev.overall_status in {"FAILED", "VERIFICATION_FAILED"}:
+            if not prev.dry_run and prev.overall_status in {"FAILED", "VERIFICATION_FAILED", "VERIFICATION_INSUFFICIENT"}:
                 prev_base = prev.steps[0].details.get("base_commit") if prev.steps else None
                 cur_cnt, ref_base = consecutive_failures.get(key, (0, prev_base))
                 if cur_cnt == 0 or prev_base == ref_base:
@@ -320,6 +334,24 @@ async def run_autopilot_cycle(
                 )
             continue
 
+        task_id = task_id_by_cluster.get((cluster.project_key, cluster.cluster_id))
+        if task_id:
+            # Re-read each decision just before dispatch. Earlier tasks can take minutes.
+            from app.db.database import SessionLocal
+            from app.db.models import TaskModel
+            from app.db.task_lifecycle import task_dispatch_blocked
+
+            session = db_session if db_session is not None else SessionLocal()
+            try:
+                task = session.get(TaskModel, task_id, populate_existing=True)
+                if not task or task_dispatch_blocked(task):
+                    continue
+                reopened = task.status == "reopened"
+            finally:
+                if db_session is None:
+                    session.close()
+        else:
+            reopened = False
         prev_run = latest_by_cluster.get((cluster.project_key, cluster.cluster_id))
         if prev_run and prev_run.repository_path == repo_path:
             same_mode = prev_run.dry_run == bool(exec_cfg.get("dry_run", True))
@@ -338,11 +370,16 @@ async def run_autopilot_cycle(
                 runs.append(runner.resume_delivery(cluster, prev_run, merge))
                 per_project_count[cluster.project_key] = used + 1
                 continue
+            if not has_target_clusters and not reopened and same_mode and prev_run.overall_status in {
+                "PR_CLOSED", "AUTO_MERGE_REQUESTED", "PR_CREATED",
+            }:
+                # An unmerged closure requires a user decision. Never create a duplicate open PR.
+                continue
             verified = prev_run.overall_status.startswith("VERIFIED") or prev_run.overall_status in {
-                "DRY_RUN_VERIFIED", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED", "PR_CLOSED",
+                "DRY_RUN_VERIFIED", "PUSHED_BRANCH", "AUTO_MERGED",
             }
             pending_checklist = not prev_run.dry_run and any(e.checklist_item for e in cluster.events)
-            if not has_target_clusters and same_mode and verified and not pending_checklist and (
+            if not has_target_clusters and not reopened and same_mode and verified and not pending_checklist and (
                 prev_run.cluster_impact is None or prev_run.cluster_impact >= cluster.total_impact
             ):
                 print(
@@ -353,7 +390,7 @@ async def run_autopilot_cycle(
 
             fail_count, failed_base = consecutive_failures.get((cluster.project_key, cluster.cluster_id), (0, None))
             max_fail_streak = int(exec_cfg.get("max_consecutive_failures", 2))
-            if not has_target_clusters and same_mode and not prev_run.dry_run and fail_count >= max_fail_streak and repo_exists:
+            if not has_target_clusters and not reopened and same_mode and not prev_run.dry_run and fail_count >= max_fail_streak and repo_exists:
                 cur_head = None
                 try:
                     import subprocess as _sp
@@ -393,7 +430,7 @@ async def run_autopilot_cycle(
         report = runner.run(
             cluster,
             constraint,
-            task_id=task_id_by_cluster.get((cluster.project_key, cluster.cluster_id)),
+            task_id=task_id,
         )
         runs.append(report)
         latest_by_cluster[(cluster.project_key, cluster.cluster_id)] = report
@@ -407,7 +444,7 @@ async def run_autopilot_cycle(
             f"=> {report.overall_status} ({step_summary})"
         )
 
-    if runs and (db_session is not None or default_store):
+    if (runs or refreshed_merge) and (db_session is not None or default_store):
         from app.db.database import SessionLocal
         from app.db.task_lifecycle import sync_tasks_for_project
 

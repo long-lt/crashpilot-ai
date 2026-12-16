@@ -102,6 +102,9 @@ def _default_sources(
         {"type": "code_audit", "enabled": True},
         {"type": "inbox_json", "enabled": True, "path": "data/inbox"},
     ]
+    if not sources[0]["enabled"]:
+        # Distinguish a draft with no Firebase ID from an explicitly disabled source.
+        sources[0]["enable_when_configured"] = True
     if input_file_path.strip():
         sources.append({"type": "file", "enabled": True, "path": input_file_path.strip()})
     return sources
@@ -216,6 +219,23 @@ def upsert_project_config(payload: dict[str, Any], path: str | None = None) -> d
         return _upsert_project_config(payload, path)
 
 
+def _update_execution_settings(exec_cfg: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Use identical delivery, verification and retry settings for create and update."""
+    for efield in ("auto_run", "dry_run", "auto_create_pr", "auto_merge"):
+        if efield in payload:
+            exec_cfg[efield] = bool(payload[efield])
+    for nfield in ("max_clusters_per_cycle", "max_retries"):
+        if nfield in payload and payload[nfield] is not None:
+            exec_cfg[nfield] = max(0 if nfield == "max_retries" else 1, int(payload[nfield]))
+    if "protected_branches" in payload and isinstance(payload["protected_branches"], list):
+        exec_cfg["protected_branches"] = [str(b).strip() for b in payload["protected_branches"] if str(b).strip()]
+    if "runtime_verifier" in payload and isinstance(payload["runtime_verifier"], dict):
+        rv_in = payload["runtime_verifier"]
+        cur_rv = dict(exec_cfg.get("runtime_verifier") or {})
+        cur_rv.update(rv_in)
+        exec_cfg["runtime_verifier"] = cur_rv
+
+
 def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> dict[str, Any]:
     """Thêm mới hoặc cập nhật 1 dự án trong config/projects.yaml."""
     key = str(payload.get("key") or "").strip()
@@ -273,19 +293,7 @@ def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> 
             item["scan_interval_minutes"] = interval
 
         exec_cfg = dict(item.get("execution") or {})
-        for efield in ("auto_run", "dry_run", "auto_create_pr", "auto_merge"):
-            if efield in payload:
-                exec_cfg[efield] = bool(payload[efield])
-        for nfield in ("max_clusters_per_cycle", "max_retries"):
-            if nfield in payload and payload[nfield] is not None:
-                exec_cfg[nfield] = max(0 if nfield == "max_retries" else 1, int(payload[nfield]))
-        if "protected_branches" in payload and isinstance(payload["protected_branches"], list):
-            exec_cfg["protected_branches"] = [str(b).strip() for b in payload["protected_branches"] if str(b).strip()]
-        if "runtime_verifier" in payload and isinstance(payload["runtime_verifier"], dict):
-            rv_in = payload["runtime_verifier"]
-            cur_rv = dict(exec_cfg.get("runtime_verifier") or {})
-            cur_rv.update(rv_in)
-            exec_cfg["runtime_verifier"] = cur_rv
+        _update_execution_settings(exec_cfg, payload)
         git_info = inspect_git_repository(item.get("repository_path"))
         if "base_branch" in payload and payload["base_branch"]:
             req_branch = str(payload["base_branch"]).strip()
@@ -301,6 +309,11 @@ def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> 
                 exec_cfg["base_branch"] = git_info["default_base_branch"] or "main"
         if exec_cfg:
             item["execution"] = exec_cfg
+
+        if item.get("firebase_project_id") or item.get("console_url"):
+            for source in item.get("sources") or []:
+                if source.get("type") == "crashlytics" and source.pop("enable_when_configured", False):
+                    source["enabled"] = True
 
         # Cập nhật nguồn file đơn lẻ nếu có truyền input_file_path
         if "input_file_path" in payload:
@@ -353,14 +366,15 @@ def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> 
                 console_url, input_file_path, firebase_project_id=firebase_project_id
             ),
             "execution": {
-                "auto_run": bool(payload.get("auto_run", True)),
-                "dry_run": bool(payload.get("dry_run", True)),
+                "auto_run": True,
+                "dry_run": True,
                 "base_branch": resolved_base,
-                "auto_create_pr": bool(payload.get("auto_create_pr", False)),
-                "auto_merge": bool(payload.get("auto_merge", False)),
-                "max_clusters_per_cycle": int(payload.get("max_clusters_per_cycle", 3)),
+                "auto_create_pr": False,
+                "auto_merge": False,
+                "max_clusters_per_cycle": 3,
             },
         }
+        _update_execution_settings(item["execution"], payload)
         projects.append(item)
 
     save_projects_config(projects, str(config_path))
