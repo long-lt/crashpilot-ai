@@ -1,5 +1,6 @@
+import logging
 from pathlib import Path
-from typing import Optional
+
 from pydantic import BaseModel, Field
 
 from app.context_collector.base import ContextEvent, ContextSource, EventCluster, SourceRunStatus
@@ -9,6 +10,8 @@ from app.context_collector.sources import (
     CrashlyticsContextSource,
     InboxJsonContextSource,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class CollectionResult(BaseModel):
@@ -21,7 +24,7 @@ class CollectionResult(BaseModel):
 class ContextCollectorManager:
     """Điều phối thu thập ngữ cảnh tự động từ nhiều nguồn linh hoạt -> Buffer & Event Queue."""
 
-    def __init__(self, queue: Optional[EventBufferQueue] = None):
+    def __init__(self, queue: EventBufferQueue | None = None):
         self._sources: dict[str, ContextSource] = {}
         self.queue = queue or EventBufferQueue()
 
@@ -37,7 +40,7 @@ class ContextCollectorManager:
         return list(self._sources.keys())
 
     def collect_all(
-        self, only_sources: Optional[list[str]] = None, *,
+        self, only_sources: list[str] | None = None, *,
         project_key: str | None = None, project_keys: set[str] | None = None,
         failed_crashlytics: dict[str, str] | None = None,
     ) -> CollectionResult:
@@ -81,6 +84,7 @@ class ContextCollectorManager:
                     )
                 )
             except Exception as exc:
+                logger.debug("Context source failed", exc_info=True)
                 statuses.append(SourceRunStatus(source=name, status="error", message=str(exc)))
 
         clusters = self.queue.cluster_events(all_events)

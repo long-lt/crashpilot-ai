@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+
 from app.browser.phase1_check import run as run_browser_check
 from app.collector import run_sync
 from app.db.database import SessionLocal, init_db
@@ -207,6 +208,7 @@ def doctor_cli():
     import shutil
     import subprocess
     from pathlib import Path
+
     from app.config import load_projects
     from app.constrained_runner.agents import detect_installed_agents, load_agent_settings
 
@@ -228,7 +230,7 @@ def doctor_cli():
 
     gh = shutil.which("gh")
     if gh:
-        auth = subprocess.run([gh, "auth", "status"], capture_output=True, text=True)
+        auth = subprocess.run([gh, "auth", "status"], check=False, capture_output=True, text=True)
         print(f"  - gh auth : {'OK (đã đăng nhập GitHub)' if auth.returncode == 0 else 'CHƯA ĐĂNG NHẬP (chạy: gh auth login)'}")
 
     print("\n[2] CLI Coding Agents (config/agents.yaml):")
@@ -269,6 +271,7 @@ def list_clusters_cli():
 
 def execute_cluster_cli(cluster_id: str, repo_path: str | None = None, apply_changes: bool = False):
     import sys
+
     from app.config import load_projects
     from app.constrained_runner import ConstrainedFourStepRunner, ConstraintConfig
     from app.context_collector import EventBufferQueue
@@ -278,9 +281,9 @@ def execute_cluster_cli(cluster_id: str, repo_path: str | None = None, apply_cha
         print(f"Không tìm thấy cluster '{cluster_id}'. Chạy 'python -m app.main clusters' để xem danh sách.")
         sys.exit(1)
 
+    from app.db.database import SessionLocal, init_db
     from app.db.models import TaskModel
     from app.db.task_lifecycle import derive_task_status_from_run, task_dispatch_blocked
-    from app.db.database import SessionLocal, init_db
 
     init_db()
     with SessionLocal() as db:
@@ -417,6 +420,7 @@ def main():
     elif args.command == "login":
         import shutil
         import subprocess
+
         from app.config import Settings
 
         backend = Settings().crashlytics_backend
@@ -448,6 +452,7 @@ def main():
             sys.exit(2 if login_errors else 1)
     elif args.command == "cycle":
         import sys
+
         from app.constrained_runner.models import FAILED_RUN_STATUSES
         from app.orchestrator import run_cycle_sync
 
@@ -508,12 +513,13 @@ def main():
     elif args.command == "retry-task":
         import sys
         from pathlib import Path
-        from app.db.models import TaskModel
-        from app.context_collector import EventBufferQueue
-        from app.db.task_lifecycle import task_dispatch_blocked
-        from app.constrained_runner import ConstrainedFourStepRunner, ConstraintConfig
+
         from app.config import load_all_projects
+        from app.constrained_runner import ConstrainedFourStepRunner, ConstraintConfig
+        from app.context_collector import EventBufferQueue
         from app.db.database import SessionLocal
+        from app.db.models import TaskModel
+        from app.db.task_lifecycle import task_dispatch_blocked
 
         with SessionLocal() as db:
             task = (
@@ -551,8 +557,9 @@ def main():
         import sys
         sys.exit(asyncio.run(check_session()))
     elif args.command == "serve":
-        import uvicorn
         from ipaddress import ip_address
+
+        import uvicorn
         try:
             local = args.host == "localhost" or ip_address(args.host).is_loopback
         except ValueError:

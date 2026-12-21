@@ -1,28 +1,39 @@
-from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
-from datetime import datetime, timedelta, UTC
 import json
-from pathlib import Path
+import logging
 import platform as py_platform
 import subprocess
 import threading
-from typing import Optional
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import urlsplit
+
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
-from ipaddress import ip_address
-import re
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
-from app.config import project_sources
-from app.config_files import editing_config
 
 from app.analyzer.source_mapper import build_diagnosis_report
-from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, classify_run_status
+from app.config import project_sources
+from app.config_files import editing_config
+from app.constrained_runner.models import (
+    COMPLETED_RUN_STATUSES,
+    FAILED_RUN_STATUSES,
+    classify_run_status,
+)
 from app.db.database import get_db, init_db
-from app.db.task_lifecycle import effective_task_ui_status, task_dispatch_blocked
-from app.db.repository import current_issues
 from app.db.models import IssueModel, ProjectModel, TaskModel
+from app.db.repository import current_issues
+from app.db.task_lifecycle import effective_task_ui_status, task_dispatch_blocked
 
+logger = logging.getLogger(__name__)
+
+# FastAPI resolves these declarations for each request.
+_DB_SESSION = Depends(get_db)
+_REQUIRED_BODY = Body(...)
+_OPTIONAL_BODY = Body(default_factory=dict)
+_PATH_PICKER_BODY = Body(default={})
 
 DASHBOARD_FILE = Path(__file__).with_name("dashboard.html")
 scheduler = None
@@ -32,6 +43,7 @@ scheduler = None
 async def lifespan(_app: FastAPI):
     global scheduler
     import os
+
     from app.scheduler import scheduler_from_env
 
     init_db()
@@ -97,7 +109,7 @@ def sync_status():
 
 
 @app.post("/api/sync/run")
-async def sync_run_now(project_key: Optional[str] = None):
+async def sync_run_now(project_key: str | None = None):
     return _queue_cycle(project_key)
 
 
@@ -128,7 +140,7 @@ def _issue_counts(db: Session) -> dict[str, int]:
 
 
 @app.get("/api/projects")
-def list_projects(db: Session = Depends(get_db)):
+def list_projects(db: Session = _DB_SESSION):
     counts = _issue_counts(db)
     projects = db.query(ProjectModel).all()
     return [
@@ -149,10 +161,10 @@ def list_projects(db: Session = Depends(get_db)):
 
 @app.get("/api/issues")
 def list_issues(
-    project_key: Optional[str] = Query(default=None),
-    issue_type: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
-    platform: Optional[str] = Query(default=None),
+    project_key: str | None = Query(default=None),
+    issue_type: str | None = Query(default=None),
+    db: Session = _DB_SESSION,
+    platform: str | None = Query(default=None),
 ):
     query = current_issues(db).options(selectinload(IssueModel.details))
     if project_key:
@@ -199,7 +211,7 @@ def _find_issue(db: Session, issue_id: str, project_key: str | None):
 
 
 @app.get("/api/issues/{issue_id}")
-def get_issue_detail(issue_id: str, db: Session = Depends(get_db), project_key: Optional[str] = None):
+def get_issue_detail(issue_id: str, db: Session = _DB_SESSION, project_key: str | None = None):
     issue = _find_issue(db, issue_id, project_key)
 
     latest_detail = issue.details[-1] if issue.details else None
@@ -239,7 +251,7 @@ def get_issue_detail(issue_id: str, db: Session = Depends(get_db), project_key: 
 
 
 @app.get("/api/issues/{issue_id}/diagnose")
-def diagnose_issue(issue_id: str, db: Session = Depends(get_db), project_key: Optional[str] = None):
+def diagnose_issue(issue_id: str, db: Session = _DB_SESSION, project_key: str | None = None):
     issue = _find_issue(db, issue_id, project_key)
 
     project = db.query(ProjectModel).filter(ProjectModel.key == issue.project_key).first()
@@ -284,7 +296,11 @@ def list_constrained_runs():
 
 @app.get("/api/settings/agents")
 def get_agent_settings_api():
-    from app.constrained_runner.agents import NEED_LABELS, detect_installed_agents, load_agent_settings
+    from app.constrained_runner.agents import (
+        NEED_LABELS,
+        detect_installed_agents,
+        load_agent_settings,
+    )
 
     settings = load_agent_settings()
     return {
@@ -301,7 +317,7 @@ def get_agent_settings_api():
 
 
 @app.put("/api/settings/agents")
-def update_agent_settings_api(payload: dict = Body(...)):
+def update_agent_settings_api(payload: dict = _REQUIRED_BODY):
     from app.constrained_runner.agents import DEFAULT_AGENTS_CONFIG_PATH
     with editing_config(DEFAULT_AGENTS_CONFIG_PATH):
         return _update_agent_settings(payload)
@@ -403,9 +419,10 @@ def _update_agent_settings(payload):
 
 
 @app.post("/api/settings/agents/scan")
-def scan_and_probe_agents_api(payload: dict = Body(default_factory=dict)):
+def scan_and_probe_agents_api(payload: dict = _OPTIONAL_BODY):
     """Quét CLI Coding Agents trên máy, kiểm tra hoạt động thực tế (health probe) và danh sách model."""
     from concurrent.futures import ThreadPoolExecutor
+
     from app.constrained_runner.agents import (
         NEED_LABELS,
         detect_installed_agents,
@@ -446,7 +463,7 @@ def scan_and_probe_agents_api(payload: dict = Body(default_factory=dict)):
 
 
 @app.get("/api/settings/projects")
-def get_projects_settings_api(db: Session = Depends(get_db)):
+def get_projects_settings_api(db: Session = _DB_SESSION):
     from app.config import inspect_git_repository, load_all_projects, resolve_crashlytics_backend
 
     projects = load_all_projects()
@@ -489,7 +506,7 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
 
 
 @app.post("/api/settings/projects")
-def upsert_project_settings_api(payload: dict = Body(...), db: Session = Depends(get_db)):
+def upsert_project_settings_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
@@ -505,7 +522,7 @@ def upsert_project_settings_api(payload: dict = Body(...), db: Session = Depends
 
 
 @app.patch("/api/settings/projects/{project_key}")
-def patch_project_settings_api(project_key: str, payload: dict = Body(...), db: Session = Depends(get_db)):
+def patch_project_settings_api(project_key: str, payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
@@ -523,7 +540,7 @@ def patch_project_settings_api(project_key: str, payload: dict = Body(...), db: 
 
 
 @app.delete("/api/settings/projects/{project_key}")
-def delete_project_settings_api(project_key: str, db: Session = Depends(get_db)):
+def delete_project_settings_api(project_key: str, db: Session = _DB_SESSION):
     from app.config import delete_project_config
 
     deleted = delete_project_config(project_key)
@@ -545,7 +562,7 @@ def get_wakeup_schedule_api():
 
 
 @app.put("/api/settings/wakeup")
-def update_wakeup_schedule_api(payload: dict = Body(default_factory=dict)):
+def update_wakeup_schedule_api(payload: dict = _OPTIONAL_BODY):
     from app.wakeup_schedule import apply_wakeup_schedule
 
     try:
@@ -562,7 +579,7 @@ def get_environment_rules_api():
 
 
 @app.post("/api/hardening/rules")
-def add_environment_rule_api(payload: dict = Body(...), db: Session = Depends(get_db)):
+def add_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.hardening import (
         CustomAuditRule,
         DiffRule,
@@ -599,7 +616,7 @@ def add_environment_rule_api(payload: dict = Body(...), db: Session = Depends(ge
 
 
 @app.post("/api/hardening/rules/delete")
-def delete_environment_rule_api(payload: dict = Body(...), db: Session = Depends(get_db)):
+def delete_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.hardening import delete_environment_rule
 
     sess = db if isinstance(db, Session) else None
@@ -622,7 +639,7 @@ def delete_environment_rule_api(payload: dict = Body(...), db: Session = Depends
 @app.get("/api/hardening/sampling")
 def get_morning_sampling_api(
     limit: int = Query(default=25, ge=1, le=100),
-    project_key: Optional[str] = Query(default=None),
+    project_key: str | None = Query(default=None),
 ):
     from app.hardening import sample_recent_runs
 
@@ -630,7 +647,7 @@ def get_morning_sampling_api(
 
 
 @app.post("/api/hardening/sampling/ai")
-def run_ai_morning_sampling_api(payload: dict = Body(default_factory=dict), db: Session = Depends(get_db)):
+def run_ai_morning_sampling_api(payload: dict = _OPTIONAL_BODY, db: Session = _DB_SESSION):
     from app.db.models import TaskModel
     from app.hardening import propose_rules_with_ai_agent, sync_rule_proposals_to_db
 
@@ -654,8 +671,8 @@ def run_ai_morning_sampling_api(payload: dict = Body(default_factory=dict), db: 
 @app.post("/api/hardening/proposals/{proposal_id}/decide")
 def decide_hardening_proposal_api(
     proposal_id: str,
-    payload: dict = Body(default_factory=dict),
-    db: Session = Depends(get_db),
+    payload: dict = _OPTIONAL_BODY,
+    db: Session = _DB_SESSION,
 ):
     from app.hardening import decide_rule_proposal
 
@@ -668,7 +685,7 @@ def decide_hardening_proposal_api(
 
 
 @app.post("/api/hardening/history/{change_id}/rollback")
-def rollback_hardening_change_api(change_id: int, db: Session = Depends(get_db)):
+def rollback_hardening_change_api(change_id: int, db: Session = _DB_SESSION):
     from app.hardening import rollback_rule_change
 
     try:
@@ -677,7 +694,7 @@ def rollback_hardening_change_api(change_id: int, db: Session = Depends(get_db))
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
@@ -687,6 +704,7 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
             dt = dt.replace(tzinfo=UTC)
         return dt
     except Exception:
+        logger.debug("Cannot parse dashboard timestamp", exc_info=True)
         return None
 
 
@@ -697,7 +715,7 @@ def _run_status(r: dict) -> str:
     return status
 
 
-def _run_timestamp(r: dict) -> Optional[str]:
+def _run_timestamp(r: dict) -> str | None:
     return r.get("finished_at") or r.get("created_at") or r.get("started_at")
 
 
@@ -712,7 +730,7 @@ def _run_summary(r: dict) -> str:
     return _run_status(r)
 
 
-def _compute_pipeline_steps_state(latest_run: Optional[dict], has_clusters: bool) -> list[dict]:
+def _compute_pipeline_steps_state(latest_run: dict | None, has_clusters: bool) -> list[dict]:
     """Tính trạng thái 4 bước Processing Flow từ dữ liệu chạy thật."""
     if not latest_run:
         return [
@@ -759,7 +777,7 @@ def _compute_pipeline_steps_state(latest_run: Optional[dict], has_clusters: bool
 
 
 def _build_trend_7d(
-    tasks: list[TaskModel], runs: list[dict], project_key: Optional[str] = None,
+    tasks: list[TaskModel], runs: list[dict], project_key: str | None = None,
     *, clusters: list[dict] | None = None,
 ) -> list[dict]:
     now = datetime.now(UTC)
@@ -868,8 +886,8 @@ def _unique_created_prs(runs: list[dict]) -> list[dict]:
 
 @app.get("/api/dashboard/overview")
 def get_dashboard_overview_api(
-    project_key: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
+    project_key: str | None = Query(default=None),
+    db: Session = _DB_SESSION,
 ):
     from app.config import inspect_git_repository, load_all_projects
     from app.constrained_runner import ConstrainedFourStepRunner
@@ -1183,13 +1201,14 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     # --- Discovery Status (Giai đoạn 1 + 2) ---
     scan_state_file = Path("data/context_queue/scan_state.json")
-    raw_last_scan: Optional[str] = None
+    raw_last_scan: str | None = None
     if scan_state_file.is_file():
         try:
             st_map = json.loads(scan_state_file.read_text(encoding="utf-8"))
             if isinstance(st_map, dict):
                 raw_last_scan = st_map.get(project_key)
         except Exception:
+            logger.debug("Cannot load last scan time", exc_info=True)
             raw_last_scan = None
     last_disc = (
         db.query(DiscoveryCycleModel)
@@ -1205,7 +1224,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
     if last_scan_dt and last_scan_dt.tzinfo is None:
         last_scan_dt = last_scan_dt.replace(tzinfo=UTC)
     interval_min = int(proj_cfg.get("scan_interval_minutes") or 60)
-    next_scan_iso: Optional[str] = None
+    next_scan_iso: str | None = None
     if bool(proj_cfg.get("enabled", True)):
         if last_scan_dt:
             next_scan_iso = (last_scan_dt + timedelta(minutes=interval_min)).isoformat()
@@ -1499,12 +1518,12 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
 
 @app.get("/api/projects/{project_key}/overview")
-def get_project_detail_overview_api(project_key: str, db: Session = Depends(get_db)):
+def get_project_detail_overview_api(project_key: str, db: Session = _DB_SESSION):
     return _build_project_lifecycle_bundle(project_key, db)
 
 
 @app.post("/api/projects/{project_key}/discover")
-async def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
+async def run_project_discovery_api(project_key: str, db: Session = _DB_SESSION):
     """Scan the selected project with the same freshness rules as scheduled discovery."""
     from app.config import load_all_projects
     from app.db.models import TaskModel
@@ -1530,7 +1549,7 @@ async def run_project_discovery_api(project_key: str, db: Session = Depends(get_
 
 
 @app.get("/api/projects/{project_key}/tasks")
-def list_project_tasks_api(project_key: str, db: Session = Depends(get_db)):
+def list_project_tasks_api(project_key: str, db: Session = _DB_SESSION):
     bundle = _build_project_lifecycle_bundle(project_key, db)
     return {"project_key": project_key, "tasks": bundle["task_queue"]}
 
@@ -1538,13 +1557,17 @@ def list_project_tasks_api(project_key: str, db: Session = Depends(get_db)):
 @app.get("/api/tasks/{task_ref}")
 def get_task_detail_api(
     task_ref: str,
-    project_key: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
+    project_key: str | None = Query(default=None),
+    db: Session = _DB_SESSION,
 ):
     from app.constrained_runner import ConstrainedFourStepRunner
     from app.context_collector import EventBufferQueue
     from app.db.models import TaskModel
-    from app.db.task_lifecycle import extract_verification_matrix, read_run_diff_text, serialize_task
+    from app.db.task_lifecycle import (
+        extract_verification_matrix,
+        read_run_diff_text,
+        serialize_task,
+    )
 
     q = db.query(TaskModel).filter((TaskModel.task_id == task_ref) | (TaskModel.cluster_id == task_ref))
     if project_key:
@@ -1583,7 +1606,7 @@ def get_task_detail_api(
 
 
 @app.patch("/api/tasks/{task_ref}")
-def update_task_api(task_ref: str, payload: dict = Body(default_factory=dict), db: Session = Depends(get_db)):
+def update_task_api(task_ref: str, payload: dict = _OPTIONAL_BODY, db: Session = _DB_SESSION):
     from app.db.models import TaskModel
     from app.db.task_lifecycle import WORKFLOW_STATUSES, serialize_task
 
@@ -1622,12 +1645,13 @@ def update_task_api(task_ref: str, payload: dict = Body(default_factory=dict), d
 @app.post("/api/tasks/{task_ref}/retry-step")
 async def retry_task_from_step_api(
     task_ref: str,
-    payload: dict = Body(default_factory=dict),
-    project_key: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
+    payload: dict = _OPTIONAL_BODY,
+    project_key: str | None = Query(default=None),
+    db: Session = _DB_SESSION,
 ):
     """Tiếp tục chạy lại từ đúng bước bị lỗi (3 hoặc 4) trên worktree hiện có thay vì chạy lại từ đầu."""
     import threading
+
     from app.config import load_all_projects
     from app.constrained_runner import ConstrainedFourStepRunner, ConstraintConfig
     from app.context_collector import EventBufferQueue
@@ -1715,8 +1739,7 @@ async def retry_task_from_step_api(
                 task_id=tid,
             )
         except Exception:
-            import logging
-            logging.getLogger(__name__).exception("Resume failed for %s at step %s", tid, from_step)
+            logger.exception("Resume failed for %s at step %s", tid, from_step)
         finally:
             _active_retry_lock.release()
 
@@ -1744,8 +1767,8 @@ async def retry_task_from_step_api(
 @app.post("/api/projects/{project_key}/tasks/run-filtered")
 async def execute_filtered_tasks_api(
     project_key: str,
-    payload: dict = Body(...),
-    db: Session = Depends(get_db),
+    payload: dict = _REQUIRED_BODY,
+    db: Session = _DB_SESSION,
 ):
     from app.context_collector import EventBufferQueue
     from app.db.models import TaskModel
@@ -1784,8 +1807,8 @@ async def execute_filtered_tasks_api(
 @app.post("/api/tasks/{task_ref}/run")
 async def execute_task_api(
     task_ref: str,
-    project_key: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
+    project_key: str | None = Query(default=None),
+    db: Session = _DB_SESSION,
 ):
     from app.context_collector import EventBufferQueue
     from app.db.models import TaskModel
@@ -1842,19 +1865,19 @@ def get_run_live_log_api(run_id: str, tail_chars: int = Query(default=40000, ge=
 
 
 @app.get("/api/projects/{project_key}/verifications")
-def get_project_verifications_api(project_key: str, db: Session = Depends(get_db)):
+def get_project_verifications_api(project_key: str, db: Session = _DB_SESSION):
     bundle = _build_project_lifecycle_bundle(project_key, db)
     return bundle["verifications"]
 
 
 @app.get("/api/projects/{project_key}/hardening")
-def get_project_hardening_api(project_key: str, db: Session = Depends(get_db)):
+def get_project_hardening_api(project_key: str, db: Session = _DB_SESSION):
     bundle = _build_project_lifecycle_bundle(project_key, db)
     return bundle["hardening"]
 
 
 @app.get("/api/projects/{project_key}/activity")
-def get_project_activity_api(project_key: str, db: Session = Depends(get_db)):
+def get_project_activity_api(project_key: str, db: Session = _DB_SESSION):
     bundle = _build_project_lifecycle_bundle(project_key, db)
     return {"project_key": project_key, "activity": bundle["activity"]}
 
@@ -1869,7 +1892,7 @@ def inspect_git_branches_api(repository_path: str = Query(default="")):
 
 
 @app.post("/api/system/pick-path")
-def pick_local_path_api(payload: dict = Body(default={})):
+def pick_local_path_api(payload: dict = _PATH_PICKER_BODY):
     """Mở hộp thoại Finder/OS gốc để chọn thư mục Source Code hoặc File đầu vào."""
     mode = str(payload.get("mode") or "folder").lower()
     if py_platform.system() != "Darwin":
@@ -1902,7 +1925,7 @@ def pick_local_path_api(payload: dict = Body(default={})):
 
 
 @app.post("/api/runs/{cluster_id}/retry")
-async def retry_cluster_run_api(cluster_id: str, db: Session = Depends(get_db)):
+async def retry_cluster_run_api(cluster_id: str, db: Session = _DB_SESSION):
     from app.context_collector import EventBufferQueue
 
     cluster = EventBufferQueue().get_cluster(cluster_id)

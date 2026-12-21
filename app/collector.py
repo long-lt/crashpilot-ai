@@ -1,10 +1,9 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Optional
 from urllib.parse import unquote, urlsplit
 
 from app.browser.extractor import CrashlyticsExtractor
@@ -17,7 +16,6 @@ from app.config import (
     resolve_crashlytics_backend,
 )
 from app.crashlytics import APP_ID, CrashlyticsClient
-from app.firebase_cli import FirebaseCliAuthError, FirebaseCliClient, FirebaseCliError
 from app.db.database import SessionLocal, init_db
 from app.db.repository import (
     save_crash_detail,
@@ -25,6 +23,7 @@ from app.db.repository import (
     sync_projects,
     update_project_sync_time,
 )
+from app.firebase_cli import FirebaseCliAuthError, FirebaseCliClient, FirebaseCliError
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +40,7 @@ def _browser_source_scope(url: str) -> tuple[str | None, str]:
 
 
 async def sync_crashlytics(
-    project_key: Optional[str] = None,
+    project_key: str | None = None,
     fetch_details_limit: int = 5,
     headless: bool = True,
     projects_file: str | None = None,
@@ -108,6 +107,7 @@ async def sync_crashlytics(
         try:
             page = await browser.start()
         except Exception as exc:
+            logger.debug("Could not start Firebase browser", exc_info=True)
             results["errors"].extend({"project": p["key"], "error": str(exc)} for p in browser_projects)
             return results
         extractor = CrashlyticsExtractor(page)
@@ -194,7 +194,7 @@ async def sync_crashlytics(
                         try:
                             await page.wait_for_url("**/issues/**", timeout=15000)
                         except Exception:
-                            pass
+                            logger.debug("Issue details URL not observed", exc_info=True)
                         await page.wait_for_timeout(4000)
 
                         # Resolve real Firebase issue_id and URL
@@ -354,7 +354,7 @@ def _sync_firebase_cli(projects: list[dict], fetch_details_limit: int) -> dict:
     return results
 
 
-def run_sync(project_key: Optional[str] = None, headless: bool = True, fetch_details_limit: int = 5):
+def run_sync(project_key: str | None = None, headless: bool = True, fetch_details_limit: int = 5):
     return asyncio.run(
         sync_crashlytics(
             project_key=project_key,

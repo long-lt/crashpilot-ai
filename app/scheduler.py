@@ -4,10 +4,13 @@ Gọi `run.sh sync` dưới dạng subprocess để dùng chung cơ chế khóa 
 với cron/lệnh tay) và ghi log vào data/logs/sync.log.
 """
 import asyncio
+import logging
 import os
 import signal
 from datetime import datetime, timedelta
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 RUN_SH = PROJECT_DIR / "run.sh"
@@ -41,7 +44,7 @@ class SyncScheduler:
                 if p_int >= 1:
                     tick = min(tick, p_int)
         except Exception:
-            pass
+            logger.debug("Using default polling interval", exc_info=True)
         return max(1, tick)
 
     async def run_once(
@@ -98,6 +101,7 @@ class SyncScheduler:
                     raise
             self.last_status = EXIT_MEANING.get(rc, f"error (exit {rc})")
         except Exception as exc:  # surface real failure, never fake success
+            logger.debug("Scheduled cycle failed", exc_info=True)
             self.last_status = f"error ({exc})"
         finally:
             self.running = False
@@ -121,7 +125,7 @@ class SyncScheduler:
                 self.next_run = datetime.now() + delay
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=delay.total_seconds())
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # Give a manual request received at the timer boundary priority.
                     if not self._wake.is_set():
                         await self.run_once(scheduled=True)

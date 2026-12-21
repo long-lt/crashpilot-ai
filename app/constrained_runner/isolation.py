@@ -1,6 +1,4 @@
 """Least-privilege child process for the supported macOS desktop runner."""
-from contextlib import contextmanager
-from datetime import datetime
 import json
 import os
 import re
@@ -10,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 
 @contextmanager
@@ -148,7 +147,7 @@ def isolated_command(
 
 def run_agent(
     command, repo, *, writable, inputs, variables, timeout, credential_names=(),
-    proxy_port=None, mobile_runtime=False, outputs=(), log_path: Optional[Path] = None,
+    proxy_port=None, mobile_runtime=False, outputs=(), log_path: Path | None = None,
 ):
     with isolated_command(command, repo, writable=writable, inputs=inputs, variables=variables,
                           credential_names=credential_names, proxy_port=proxy_port,
@@ -223,33 +222,37 @@ def run_agent(
                     stderr = b"".join(err_buf).decode("utf-8", errors="replace")
                     return subprocess.CompletedProcess(command, rc, stdout, stderr)
 
-        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-            with subprocess.Popen(argv, cwd=repo, env=env,
-                                  stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
-                                  start_new_session=True) as proc:
+        with (
+            tempfile.TemporaryFile() as out_f,
+            tempfile.TemporaryFile() as err_f,
+            subprocess.Popen(
+                argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                stdout=out_f, stderr=err_f, start_new_session=True,
+            ) as proc,
+        ):
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
                 try:
-                    rc = proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                    proc.wait()
-                    out_f.seek(0)
-                    err_f.seek(0)
-                    raise subprocess.TimeoutExpired(
-                        command,
-                        timeout,
-                        output=out_f.read().decode("utf-8", errors="replace"),
-                        stderr=err_f.read().decode("utf-8", errors="replace"),
-                    )
-                finally:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                proc.wait()
                 out_f.seek(0)
                 err_f.seek(0)
-                stdout = out_f.read().decode("utf-8", errors="replace")
-                stderr = err_f.read().decode("utf-8", errors="replace")
-                return subprocess.CompletedProcess(command, rc, stdout, stderr)
+                raise subprocess.TimeoutExpired(
+                    command,
+                    timeout,
+                    output=out_f.read().decode("utf-8", errors="replace"),
+                    stderr=err_f.read().decode("utf-8", errors="replace"),
+                )
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            out_f.seek(0)
+            err_f.seek(0)
+            stdout = out_f.read().decode("utf-8", errors="replace")
+            stderr = err_f.read().decode("utf-8", errors="replace")
+            return subprocess.CompletedProcess(command, rc, stdout, stderr)

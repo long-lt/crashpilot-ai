@@ -561,6 +561,7 @@ def test_workflow_statuses_missing_repo_is_todo_and_failure_info(tmp_path):
 
 def test_step4_fail_fast_stops_at_4a_without_running_4b_or_4c(tmp_path, monkeypatch):
     import subprocess
+
     from app.constrained_runner import pipeline as pl
     from app.constrained_runner.models import AgentTrack, ConstraintConfig, StepResult, StepStatus
     from app.constrained_runner.verifier import VerificationResult

@@ -1,5 +1,6 @@
 from pathlib import Path
-from playwright.async_api import async_playwright, BrowserContext, Page
+
+from playwright.async_api import BrowserContext, Page, async_playwright
 
 
 class FirebaseBrowser:

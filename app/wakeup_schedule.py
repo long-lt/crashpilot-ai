@@ -9,6 +9,7 @@ Kết hợp cả 2 cơ chế thật trên hệ điều hành (Zero Mock Policy):
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import platform
 import plistlib
@@ -22,6 +23,8 @@ import yaml
 from pydantic import BaseModel, Field
 
 from app.config_files import write_yaml
+
+logger = logging.getLogger(__name__)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 RUN_SH = PROJECT_DIR / "run.sh"
@@ -235,6 +238,7 @@ def get_current_crontab_lines() -> list[str]:
     try:
         res = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5, check=False)
     except Exception:
+        logger.debug("Cannot read crontab", exc_info=True)
         return []
     if res.returncode != 0:
         return []
@@ -249,6 +253,7 @@ def _try_write_crontab_lines(lines: list[str]) -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, "Quá thời gian ghi crontab (macOS TCC đang chờ cấp quyền)."
     except Exception as exc:
+        logger.debug("Cannot write crontab", exc_info=True)
         return False, str(exc)
     if proc.returncode != 0:
         return False, (proc.stderr or proc.stdout or "").strip()
@@ -430,6 +435,7 @@ def get_wakeup_status(*, config_path: Path | None = None) -> dict:
         try:
             log_tail = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
         except Exception:
+            logger.debug("Cannot read wakeup log", exc_info=True)
             log_tail = []
 
     scheduler_active = bool(cfg.enabled and (launchd_loaded or launchd_installed or active_cron_line))

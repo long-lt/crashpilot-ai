@@ -4,14 +4,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from test_crashpilot_review import cycle
+from test_crashpilot_review import sandbox as _sandbox
 
 from app.config import load_all_projects, save_projects_config
-from app.constrained_runner import ConstraintConfig, ConstrainedFourStepRunner
+from app.constrained_runner import ConstrainedFourStepRunner, ConstraintConfig
 from app.constrained_runner.agents import (
-    default_pipeline_steps, load_agent_settings, resolve_agents_for_need, resolve_verifier_agents,
+    default_pipeline_steps,
+    load_agent_settings,
+    resolve_agents_for_need,
+    resolve_verifier_agents,
 )
 from app.hardening.rules_manager import load_environment_rules, rollback_rule_change
-from test_crashpilot_review import cycle, sandbox as _sandbox
 
 sandbox = _sandbox
 

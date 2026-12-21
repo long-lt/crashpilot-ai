@@ -4,7 +4,7 @@ import json
 import plistlib
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -13,7 +13,8 @@ import test_crashpilot_review as review
 from test_crashpilot_review import _executor, cycle, prepare_live_run
 
 from app.config import load_projects, project_sources, save_projects_config
-from app.constrained_runner import agents, isolation, pipeline, runtime_verifier as rv
+from app.constrained_runner import agents, isolation, pipeline
+from app.constrained_runner import runtime_verifier as rv
 from app.context_collector import EventBufferQueue
 from app.db.models import DiscoveryCycleModel
 from app.db.repository import save_or_update_issue, sync_projects
@@ -70,7 +71,7 @@ def test_only_successful_sources_dispatch_with_partial_sync(sandbox):
     before = {c.cluster_id for c in queue.load()}
     assert len(before) == 4
     queue.store_path.with_name("scan_state.json").write_text(
-        json.dumps({"three": datetime.now(timezone.utc).isoformat()})
+        json.dumps({"three": datetime.now(UTC).isoformat()})
     )
     sync = AsyncMock(
         return_value={

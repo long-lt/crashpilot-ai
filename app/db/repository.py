@@ -1,7 +1,7 @@
 import hashlib
 import json
-from datetime import datetime, UTC
-from typing import Optional
+from datetime import UTC, datetime
+
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, aliased
 
@@ -178,8 +178,8 @@ def current_issues(db: Session):
 
 def get_all_issues(
     db: Session,
-    project_key: Optional[str] = None,
-    platform: Optional[str] = None,
+    project_key: str | None = None,
+    platform: str | None = None,
 ) -> list[IssueModel]:
     query = current_issues(db)
     if project_key:

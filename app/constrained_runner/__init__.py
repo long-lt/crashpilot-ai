@@ -1,7 +1,7 @@
 from app.constrained_runner.agents import (
+    NEED_LABELS,
     AgentProfile,
     AgentSettings,
-    NEED_LABELS,
     detect_installed_agents,
     load_agent_settings,
     resolve_agent_for_need,
@@ -14,7 +14,11 @@ from app.constrained_runner.models import (
     StepResult,
     StepStatus,
 )
-from app.constrained_runner.pipeline import ConstrainedFourStepRunner, classify_track, detect_default_checks
+from app.constrained_runner.pipeline import (
+    ConstrainedFourStepRunner,
+    classify_track,
+    detect_default_checks,
+)
 
 __all__ = [
     "NEED_LABELS",

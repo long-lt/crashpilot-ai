@@ -1,23 +1,22 @@
-from contextlib import ExitStack
 import asyncio
 import concurrent.futures
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
-import shutil
 import subprocess
 import time
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Optional
 from urllib.parse import urljoin, urlparse
+
 from pydantic import BaseModel, Field
 
 from app.constrained_runner.isolation import isolated_command
 from app.constrained_runner.models import RuntimeVerifierConfig
-
 
 logger = logging.getLogger(__name__)
 _SIMCTL_TIMEOUT_SEC = 45
@@ -33,8 +32,8 @@ class RuntimeVerifyOutcome(BaseModel):
     page_errors: list[str] = Field(default_factory=list)
     server_errors: list[str] = Field(default_factory=list)
     mobile_output: str = ""
-    screenshot_path: Optional[str] = None
-    skipped_reason: Optional[str] = None
+    screenshot_path: str | None = None
+    skipped_reason: str | None = None
 
 
 def _owns_listener(proc: subprocess.Popen, port: int) -> bool:
@@ -42,7 +41,7 @@ def _owns_listener(proc: subprocess.Popen, port: int) -> bool:
     if proc.poll() is not None:
         return False
     listeners = subprocess.run(
-        ["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"],
+        ["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"], check=False,
         capture_output=True, text=True, timeout=3,
     )
     groups = set()
@@ -69,13 +68,57 @@ def _wait_for_url(url: str, timeout_sec: int, proc: subprocess.Popen, port: int)
     return False
 
 
-async def _run_web_cdp_async(
+async def _exercise_page(
+    url: str, cfg: RuntimeVerifierConfig, artifacts_dir: Path, outcome: RuntimeVerifyOutcome
+) -> None:
+    from playwright.async_api import async_playwright
+
+    target_origin = urlparse(url)[:2]
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(channel="chromium", headless=True)
+        page = await browser.new_page(viewport={"width": 1280, "height": 800})
+        page.on("console", lambda m: outcome.console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: outcome.page_errors.append(str(e)))
+        page.on(
+            "response",
+            lambda r: outcome.server_errors.append(f"HTTP {r.status} {r.url}") if r.status >= 500 else None,
+        )
+
+        response = await page.goto(url, wait_until="networkidle", timeout=cfg.timeout_sec * 1000)
+        if not response or not response.ok or urlparse(page.url)[:2] != urlparse(url)[:2]:
+            raise ValueError("Trang được kiểm thử không phản hồi thành công tại đúng địa chỉ.")
+
+        # Fuzzing: click thử các nút/link cùng origin hiển thị trên màn hình
+        max_clicks = max(0, cfg.fuzz_clicks)
+        for idx in range(max_clicks):
+            clickables = page.locator("button:visible:not([disabled]), [role='button']:visible, a[href]:visible")
+            count = await clickables.count()
+            if count == 0 or idx >= count:
+                break
+            el = clickables.nth(idx)
+            try:
+                href = await el.get_attribute("href")
+                if href and urlparse(urljoin(page.url, href))[:2] != target_origin:
+                    continue
+                await el.click(timeout=3000)
+                outcome.clicks_performed += 1
+                await page.wait_for_timeout(250)
+            except Exception:
+                logger.debug("Skipping unavailable click target", exc_info=True)
+                continue
+
+        shot = artifacts_dir / "runtime_verify.png"
+        await page.screenshot(path=str(shot), full_page=False)
+        outcome.screenshot_path = str(shot)
+        await browser.close()
+
+
+def _run_web_cdp(
     repo_root: Path,
     cfg: RuntimeVerifierConfig,
     artifacts_dir: Path,
 ) -> RuntimeVerifyOutcome:
-    from playwright.async_api import async_playwright
-
     outcome = RuntimeVerifyOutcome(executed=True, mode="web_cdp", passed=True)
     if not cfg.url:
         return RuntimeVerifyOutcome(
@@ -84,7 +127,7 @@ async def _run_web_cdp_async(
 
     resources = ExitStack()
     url = cfg.url
-    proc: Optional[subprocess.Popen] = None
+    proc: subprocess.Popen | None = None
     try:
         if cfg.start_command:
             command = cfg.start_command
@@ -113,51 +156,14 @@ async def _run_web_cdp_async(
                 )
                 return outcome
 
-        target_origin = urlparse(url)[:2]
-
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(channel="chromium", headless=True)
-            page = await browser.new_page(viewport={"width": 1280, "height": 800})
-            page.on("console", lambda m: outcome.console_errors.append(m.text) if m.type == "error" else None)
-            page.on("pageerror", lambda e: outcome.page_errors.append(str(e)))
-            page.on(
-                "response",
-                lambda r: outcome.server_errors.append(f"HTTP {r.status} {r.url}") if r.status >= 500 else None,
-            )
-
-            response = await page.goto(url, wait_until="networkidle", timeout=cfg.timeout_sec * 1000)
-            if not response or not response.ok or urlparse(page.url)[:2] != urlparse(url)[:2]:
-                raise ValueError("Trang được kiểm thử không phản hồi thành công tại đúng địa chỉ.")
-
-            # Fuzzing: click thử các nút/link cùng origin hiển thị trên màn hình
-            max_clicks = max(0, cfg.fuzz_clicks)
-            for idx in range(max_clicks):
-                clickables = page.locator("button:visible:not([disabled]), [role='button']:visible, a[href]:visible")
-                count = await clickables.count()
-                if count == 0 or idx >= count:
-                    break
-                el = clickables.nth(idx)
-                try:
-                    href = await el.get_attribute("href")
-                    if href and urlparse(urljoin(page.url, href))[:2] != target_origin:
-                        continue
-                    await el.click(timeout=3000)
-                    outcome.clicks_performed += 1
-                    await page.wait_for_timeout(250)
-                except Exception:
-                    continue
-
-            shot = artifacts_dir / "runtime_verify.png"
-            await page.screenshot(path=str(shot), full_page=False)
-            outcome.screenshot_path = str(shot)
-            await browser.close()
-
+        asyncio.run(_exercise_page(url, cfg, artifacts_dir, outcome))
         if proc and not _owns_listener(proc, port):
             outcome.server_errors.append("Ứng dụng của lượt kiểm thử đã ngừng phục vụ.")
         if outcome.console_errors or outcome.page_errors or outcome.server_errors:
             outcome.passed = False
         return outcome
     except Exception as exc:
+        logger.debug("Web verification failed", exc_info=True)
         outcome.passed = False
         outcome.page_errors.append(f"Lỗi Runtime Verifier (web_cdp): {exc}")
         return outcome
@@ -180,7 +186,7 @@ async def _run_web_cdp_async(
 
 
 def _run_mobile_command(
-    command: list[str], repo_root: Path, timeout: Optional[int] = None, *,
+    command: list[str], repo_root: Path, timeout: int | None = None, *,
     writable: bool = False, outputs: tuple[Path, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Chạy lệnh kiểm thử mobile trực tiếp trên máy Mac để dùng iOS Simulator không bị chặn bởi sandbox."""
@@ -202,8 +208,8 @@ def _run_mobile_command(
 
 def _detect_booted_ios_simulator(
     repo_root: Path,
-    preferred_id: Optional[str] = None,
-) -> Optional[str]:
+    preferred_id: str | None = None,
+) -> str | None:
     xcrun = shutil.which("xcrun")
     if not xcrun:
         return None
@@ -253,8 +259,8 @@ def _detect_booted_ios_simulator(
 def _detect_flutter_device(
     flutter_bin: str,
     repo_root: Path,
-    preferred_id: Optional[str] = None,
-) -> tuple[Optional[str], str, bool]:
+    preferred_id: str | None = None,
+) -> tuple[str | None, str, bool]:
     ios_sim_id = _detect_booted_ios_simulator(repo_root, preferred_id=preferred_id)
     if ios_sim_id:
         return ios_sim_id, "ios", True
@@ -330,6 +336,7 @@ def _run_ios_simulator_smoke(
                 plist_data = plistlib.load(f)
             bundle_id = str(plist_data.get("CFBundleIdentifier") or "").strip()
         except Exception:
+            logger.debug("Cannot read iOS bundle ID", exc_info=True)
             bundle_id = ""
     if not bundle_id:
         outcome.passed = False
@@ -375,7 +382,7 @@ def _run_ios_simulator_smoke(
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         shot_path = artifacts_dir / "runtime_4b_ios_simulator.png"
         shot_res = subprocess.run(
-            [xcrun, "simctl", "io", device_id, "screenshot", str(shot_path)],
+            [xcrun, "simctl", "io", device_id, "screenshot", str(shot_path)], check=False,
             capture_output=True,
             text=True,
             timeout=20,
@@ -385,7 +392,7 @@ def _run_ios_simulator_smoke(
 
     finally:
         subprocess.run(
-            [xcrun, "simctl", "terminate", device_id, bundle_id],
+            [xcrun, "simctl", "terminate", device_id, bundle_id], check=False,
             capture_output=True,
             text=True,
             timeout=_SIMCTL_TIMEOUT_SEC,
@@ -480,7 +487,7 @@ def _run_flutter_mobile(
 
 def run_runtime_verifier(
     repo_root: Path,
-    cfg: Optional[RuntimeVerifierConfig],
+    cfg: RuntimeVerifierConfig | None,
     artifacts_dir: Path,
     *,
     live: bool = False,
@@ -499,5 +506,5 @@ def run_runtime_verifier(
 
     # Chạy Playwright async trên thread riêng để an toàn khi gọi bên trong asyncio event loop
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(asyncio.run, _run_web_cdp_async(repo_root, cfg, artifacts_dir))
+        future = pool.submit(_run_web_cdp, repo_root, cfg, artifacts_dir)
         return future.result(timeout=cfg.timeout_sec + cfg.startup_timeout_sec + 15)

@@ -4,12 +4,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from test_crashpilot_review import cycle
+from test_crashpilot_review import sandbox as _sandbox
 
 from app.context_collector.base import ContextEvent, EventCategory
 from app.context_collector.queue import EventBufferQueue
-from app.db.task_lifecycle import extract_verification_matrix, infer_specialist, sync_tasks_for_project
+from app.db.task_lifecycle import (
+    extract_verification_matrix,
+    infer_specialist,
+    sync_tasks_for_project,
+)
 from app.hardening.morning_sampler import _extract_run_digest
-from test_crashpilot_review import cycle, sandbox as _sandbox
 
 sandbox = _sandbox
 

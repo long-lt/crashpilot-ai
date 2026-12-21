@@ -1,36 +1,40 @@
+import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 from pydantic import BaseModel, Field
 
-from app.constrained_runner.flutter_checks import acceptance_results
-from app.constrained_runner.isolation import run_agent
 from app.constrained_runner.agents import (
     AgentSettings,
     load_agent_settings,
     resolve_verifier_agents,
 )
+from app.constrained_runner.flutter_checks import acceptance_results
+from app.constrained_runner.isolation import run_agent
 from app.hardening import EnvironmentRules, load_environment_rules
+
+logger = logging.getLogger(__name__)
 
 
 class VerifierAgentOutcome(BaseModel):
     executed: bool = False
     agent: str = "none"
     passed: bool = True
-    exit_code: Optional[int] = None
+    exit_code: int | None = None
     verdict_text: str = ""
-    skipped_reason: Optional[str] = None
+    skipped_reason: str | None = None
 
 
 class VerificationResult(BaseModel):
     passed: bool
     diff_violations: list[str] = Field(default_factory=list)
     checks: list[dict[str, Any]] = Field(default_factory=list)
-    verifier_agent: Optional[VerifierAgentOutcome] = None
+    verifier_agent: VerifierAgentOutcome | None = None
 
 
 class PrGateOutcome(BaseModel):
@@ -39,10 +43,10 @@ class PrGateOutcome(BaseModel):
     pr_created: bool = False
     auto_merge_requested: bool = False
     merged: bool = False
-    commit_sha: Optional[str] = None
-    pr_url: Optional[str] = None
+    commit_sha: str | None = None
+    pr_url: str | None = None
     timed_out: bool = False
-    error: Optional[str] = None
+    error: str | None = None
 
 
 def detect_independent_verify_checks(repo_root: Path) -> list[list[str]]:
@@ -59,11 +63,11 @@ def run_independent_verification(
     repo_root: Path,
     verify_commands: list[list[str]],
     diff_text: str,
-    env_rules: Optional[EnvironmentRules] = None,
+    env_rules: EnvironmentRules | None = None,
     timeout_sec: int = 180,
     isolate: bool = False,
-    project_key: Optional[str] = None,
-    flutter_acceptance: Optional[list[str]] = None,
+    project_key: str | None = None,
+    flutter_acceptance: list[str] | None = None,
 ) -> VerificationResult:
     """Giai đoạn 4: Kiểm định độc lập diff (chống lộ secret/conflict) & chạy test hồi quy."""
     rules = (env_rules or load_environment_rules()).for_project(project_key)
@@ -99,7 +103,7 @@ def run_independent_verification(
             if isolate:
                 res = run_agent(cmd, repo_root, writable=True, inputs=[], variables={}, timeout=timeout_sec)
             else:
-                res = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=timeout_sec)
+                res = subprocess.run(cmd, check=False, cwd=repo_root, capture_output=True, text=True, timeout=timeout_sec)
             passed = res.returncode == 0
             checks_log.append(
                 {
@@ -126,6 +130,7 @@ def run_independent_verification(
                 all_ok = False
                 break
         except Exception as exc:
+            logger.debug("Independent verification command failed", exc_info=True)
             all_ok = False
             checks_log.append({"cmd": " ".join(cmd), "exit_code": -1, "passed": False, "output_tail": str(exc)})
             break
@@ -138,8 +143,8 @@ def run_verifier_agent(
     brief_path: Path,
     diff_text: str,
     dry_run: bool = True,
-    custom_verifier_command: Optional[list[str]] = None,
-    agent_settings: Optional[AgentSettings] = None,
+    custom_verifier_command: list[str] | None = None,
+    agent_settings: AgentSettings | None = None,
     timeout_sec: int = 300,
 ) -> VerifierAgentOutcome:
     """Chạy Verifier AI Agent độc lập ở Bước 4 để đánh giá git diff (hỗ trợ chuỗi fallback agent)."""
@@ -176,7 +181,7 @@ def run_verifier_agent(
     )
     patch.write_bytes(review_text.encode("utf-8", errors="surrogateescape"))
 
-    last_outcome: Optional[VerifierAgentOutcome] = None
+    last_outcome: VerifierAgentOutcome | None = None
     for cand, cmd, agent_label, run_timeout in exec_list:
         profile = cfg.profiles.get(cand.agent_id) if cand else None
         try:
@@ -208,6 +213,7 @@ def run_verifier_agent(
             if res.returncode == 0 and (passed or "VERDICT:" in combined.upper()):
                 return last_outcome
         except Exception as exc:
+            logger.debug("Verifier agent failed", exc_info=True)
             last_outcome = VerifierAgentOutcome(
                 executed=True,
                 agent=agent_label,

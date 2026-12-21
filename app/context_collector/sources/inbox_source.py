@@ -5,7 +5,6 @@ import io
 import json
 import re
 from pathlib import Path
-from typing import Optional
 
 from app.analyzer.source_mapper import extract_file_line_refs
 from app.context_collector.base import ChecklistItem, ContextEvent, ContextSource, EventCategory
@@ -124,7 +123,7 @@ class FileInputContextSource(ContextSource):
         self,
         inbox_dir: Path | str = "data/inbox",
         *,
-        source_name: Optional[str] = None,
+        source_name: str | None = None,
         default_project_key: str = "default",
         default_category: str = "other",
     ):
@@ -155,7 +154,7 @@ class FileInputContextSource(ContextSource):
         kind = "file" if self.input_path.is_file() else f"{len(files)} file"
         return True, f"ready ({kind})"
 
-    def _parse_category(self, raw: Optional[str]) -> EventCategory:
+    def _parse_category(self, raw: str | None) -> EventCategory:
         val = (raw or self.default_category or "other").strip().lower()
         try:
             return EventCategory(val)

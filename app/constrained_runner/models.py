@@ -1,6 +1,7 @@
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, Literal, Optional
+from typing import Any, Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -29,14 +30,14 @@ class RuntimeVerifierConfig(BaseModel):
     enabled: bool = False
     mode: Literal["web_cdp", "flutter_mobile"] = "web_cdp"
     # Cho mode web_cdp:
-    url: Optional[str] = None
-    start_command: Optional[list[str]] = None
+    url: str | None = None
+    start_command: list[str] | None = None
     startup_timeout_sec: int = Field(default=30, ge=1, strict=True)
     fuzz_clicks: int = Field(default=8, ge=0, strict=True)
     # Cho mode flutter_mobile:
-    device_id: Optional[str] = None
+    device_id: str | None = None
     test_target: str = "integration_test"
-    android_package: Optional[str] = None
+    android_package: str | None = None
     monkey_events: int = Field(default=0, ge=0, strict=True)
     timeout_sec: int = Field(default=180, ge=1, strict=True)
 
@@ -52,9 +53,9 @@ class ConstraintConfig(BaseModel):
     mechanical_checks: list[list[str]] = Field(default_factory=list)
     verify_commands: list[list[str]] = Field(default_factory=list)
     flutter_acceptance: dict[str, list[str]] = Field(default_factory=dict)
-    runtime_verifier: Optional[RuntimeVerifierConfig] = None
-    executor_command: Optional[list[str]] = None
-    verifier_command: Optional[list[str]] = None
+    runtime_verifier: RuntimeVerifierConfig | None = None
+    executor_command: list[str] | None = None
+    verifier_command: list[str] | None = None
     max_retries: int = 1
     check_timeout_sec: int = 120
     dry_run: bool = True
@@ -112,17 +113,17 @@ class StepResult(BaseModel):
 class PipelineRunReport(BaseModel):
     run_id: str
     cluster_id: str
-    task_id: Optional[str] = None
+    task_id: str | None = None
     project_key: str
-    cluster_impact: Optional[int] = None
+    cluster_impact: int | None = None
     track: AgentTrack
     repository_path: str
-    branch_name: Optional[str] = None
-    pr_url: Optional[str] = None
+    branch_name: str | None = None
+    pr_url: str | None = None
     dry_run: bool = True
     overall_status: str  # RUNNING, VERIFIED_READY_FOR_PR, VERIFIED_NO_CHANGES, BLOCKED, FAILED
-    current_step: Optional[int] = None
-    current_step_name: Optional[str] = None
+    current_step: int | None = None
+    current_step_name: str | None = None
     steps: list[StepResult] = Field(default_factory=list)
     flutter_acceptance_results: dict[str, str] = Field(default_factory=dict)
     verification_rounds: list[dict[str, Any]] = Field(default_factory=list)

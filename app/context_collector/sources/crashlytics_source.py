@@ -1,9 +1,11 @@
 from pathlib import Path
+
 from sqlalchemy.orm import selectinload
+
 from app.context_collector.base import ContextEvent, ContextSource, EventCategory
 from app.db.database import DATABASE_FILE, SessionLocal, init_db
-from app.db.repository import current_issues
 from app.db.models import IssueModel
+from app.db.repository import current_issues
 
 
 class CrashlyticsContextSource(ContextSource):

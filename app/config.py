@@ -1,12 +1,16 @@
+import logging
+import re
+import subprocess
 from pathlib import Path
 from typing import Any, Literal
-from pydantic_settings import BaseSettings, SettingsConfigDict
-import subprocess
-import yaml
-import re
 from urllib.parse import urlsplit
+
+import yaml
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from app.config_files import editing_config, write_yaml
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_PROJECTS_FILE = "config/projects.yaml"
 VALID_CRASHLYTICS_BACKENDS = ("firebase_cli", "api", "browser")
@@ -53,9 +57,9 @@ def load_all_projects(path: str | None = None) -> list[dict[str, Any]]:
         raise
     data = yaml.safe_load(contents) or {}
     projects = data.get("projects", [])
-    if not isinstance(projects, list):
-        raise ValueError("'projects' must be a list")
-    return projects
+    if isinstance(projects, list):
+        return projects
+    raise ValueError("'projects' must be a list")
 
 
 def load_projects(path: str | None = None) -> list[dict[str, Any]]:
@@ -151,6 +155,7 @@ def inspect_git_repository(repository_path: str | Path | None) -> dict[str, Any]
             )
             return res.stdout.strip() if res.returncode == 0 else ""
         except Exception:
+            logger.debug("Git metadata unavailable", exc_info=True)
             return ""
 
     current = _git("branch", "--show-current") or _git("symbolic-ref", "--quiet", "--short", "HEAD") or None

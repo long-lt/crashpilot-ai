@@ -94,11 +94,13 @@ def test_runner_outcomes_on_dashboard(status, group):
 
 def test_dashboard_keeps_drafts_and_sends_project_scope(tmp_path, db_session, monkeypatch):
     from urllib.parse import urlsplit
-    from playwright.sync_api import sync_playwright, expect
+
+    from playwright.sync_api import expect, sync_playwright
+
     from app import config
     from app.api import server
-    from app.context_collector import EventBufferQueue
     from app.constrained_runner import ConstrainedFourStepRunner
+    from app.context_collector import EventBufferQueue
 
     project = {"key": "demo", "enabled": True, "execution": {"auto_merge": True}}
     monkeypatch.setattr(config, "load_all_projects", lambda: [project])
@@ -252,8 +254,10 @@ def test_duplicate_issue_ids_require_project(db_session):
 ])
 def test_dashboard_access_is_local_and_same_origin(peer, host, origin, expected):
     import asyncio
+
     from starlette.requests import Request
     from starlette.responses import Response
+
     from app.api.server import local_access_only
     req = Request({"type":"http", "method":"POST", "scheme":"http", "path":"/", "root_path":"",
                    "query_string":b"", "client":(peer, 1234), "server":("localhost", 80),
@@ -265,6 +269,7 @@ def test_dashboard_access_is_local_and_same_origin(peer, host, origin, expected)
 
 def test_crash_collection_and_sync_respect_project_sources(db_session, tmp_path, monkeypatch):
     import asyncio
+
     from app import collector
     from app.context_collector.sources import crashlytics_source
     from app.orchestrator import build_collector_from_projects
@@ -290,8 +295,9 @@ def test_crash_collection_and_sync_respect_project_sources(db_session, tmp_path,
 
 def test_scoped_cli_and_constant_query_count(db_session):
     from sqlalchemy import event
-    from app.main import _cli_issue
+
     from app.db.models import IssueModel
+    from app.main import _cli_issue
     for i in range(6):
         key = f"project-{i}"
         sync_projects(db_session, [{"key": key}])
@@ -310,6 +316,7 @@ def test_scoped_cli_and_constant_query_count(db_session):
 def test_failed_firebase_project_does_not_skip_next(db_session, tmp_path, monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock
+
     from app import collector
     monkeypatch.setenv("CRASHPILOT_CRASHLYTICS_BACKEND", "browser")
     monkeypatch.chdir(tmp_path)
@@ -336,12 +343,14 @@ def test_failed_firebase_project_does_not_skip_next(db_session, tmp_path, monkey
 
 def test_task_lifecycle_6_tabs_verifications_and_hardening_rollback(tmp_path, db_session, monkeypatch):
     from urllib.parse import urlsplit
-    from playwright.sync_api import sync_playwright, expect
+
+    from playwright.sync_api import expect, sync_playwright
+
     from app import config
     from app.api import server
-    from app.context_collector import ContextEvent, EventBufferQueue, EventCategory, EventCluster
     from app.constrained_runner import ConstrainedFourStepRunner
     from app.constrained_runner.models import AgentTrack, PipelineRunReport, StepResult, StepStatus
+    from app.context_collector import ContextEvent, EventBufferQueue, EventCategory, EventCluster
     from app.hardening import morning_sampler, rules_manager
 
     repo_dir = tmp_path / "demo_repo"
@@ -523,6 +532,7 @@ def test_task_lifecycle_6_tabs_verifications_and_hardening_rollback(tmp_path, db
 
 def test_retry_task_from_step_rejects_path_traversal(tmp_path, db_session, monkeypatch):
     import asyncio
+
     from app import config
     from app.api import server
     from app.db.models import TaskModel

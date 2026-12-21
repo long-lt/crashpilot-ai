@@ -82,6 +82,7 @@ def test_resolve_agent_routing_and_retry_prompt(tmp_path):
 
 def test_agent_boundaries_and_complete_verifier_patch(tmp_path, monkeypatch):
     import sys
+
     from app.constrained_runner.isolation import run_agent
     from app.constrained_runner.verifier import run_verifier_agent
 
@@ -141,7 +142,11 @@ def test_none_routing_persists_from_pipeline_editor(tmp_path, monkeypatch):
 
 
 def test_fallback_agents_in_pipeline_steps_are_resolved(tmp_path):
-    from app.constrained_runner.agents import PipelineAgentAssignment, resolve_agents_for_need, resolve_verifier_agents
+    from app.constrained_runner.agents import (
+        PipelineAgentAssignment,
+        resolve_agents_for_need,
+        resolve_verifier_agents,
+    )
 
     brief = tmp_path / "brief.md"
     brief.write_text("# Brief", encoding="utf-8")

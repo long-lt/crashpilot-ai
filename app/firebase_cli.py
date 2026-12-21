@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
+from contextlib import ExitStack
 from typing import Any, BinaryIO, Self
 from urllib.parse import unquote, urlsplit
 
@@ -228,6 +229,7 @@ class FirebaseCliClient:
         self.command = command or resolve_firebase_mcp_command()
         self.timeout = timeout
         self._proc: subprocess.Popen[bytes] | None = None
+        self._resources = ExitStack()
         self._stderr: BinaryIO | None = None
         self._stdout_buffer = bytearray()
         self._next_id = 1
@@ -242,7 +244,10 @@ class FirebaseCliClient:
     def start(self) -> None:
         if self._proc is not None:
             return
-        self._stderr = tempfile.TemporaryFile()
+        # Keep stderr available for diagnostics until the client is closed.
+        with ExitStack() as resources:
+            self._stderr = resources.enter_context(tempfile.TemporaryFile())
+            self._resources = resources.pop_all()
         try:
             self._proc = subprocess.Popen(
                 self.command,
@@ -286,7 +291,7 @@ class FirebaseCliClient:
             if proc.stdout:
                 proc.stdout.close()
         if self._stderr is not None:
-            self._stderr.close()
+            self._resources.close()
             self._stderr = None
 
     def _exchange(

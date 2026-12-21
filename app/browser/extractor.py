@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import re
-from typing import Optional
+
 from playwright.async_api import Locator, Page
 
 from app.models.issue import CrashDetail, CrashIssue, StackFrame
@@ -29,6 +29,7 @@ class CrashlyticsExtractor:
             await self.page.wait_for_timeout(1500)
             return True
         except Exception:
+            logger.debug("Crashlytics page is not ready", exc_info=True)
             return False
 
     async def get_issue_row_locators(self) -> list[Locator]:
@@ -40,7 +41,7 @@ class CrashlyticsExtractor:
         row: Locator,
         project_key: str,
         firebase_project_id: str,
-        platform: Optional[str] = None,
+        platform: str | None = None,
         base_url: str = "",
     ) -> CrashIssue:
         """Parse a single tr.fire-table-row.data-row into a CrashIssue."""
@@ -128,7 +129,7 @@ class CrashlyticsExtractor:
         self,
         project_key: str,
         firebase_project_id: str,
-        platform: Optional[str] = None,
+        platform: str | None = None,
     ) -> list[CrashIssue]:
         """Extract all crash issues visible in the Crashlytics issues table."""
         if await self.is_login_required():
@@ -279,8 +280,9 @@ class CrashlyticsExtractor:
                 return int(float(val_str[:-1]) * 1000000)
             return int(val_str)
         except Exception:
+            logger.debug("Cannot parse issue count", exc_info=True)
             return 0
 
-    def _extract_regex(self, text: str, pattern: str) -> Optional[str]:
+    def _extract_regex(self, text: str, pattern: str) -> str | None:
         m = re.search(pattern, text, re.IGNORECASE)
         return m.group(1).strip() if m else None

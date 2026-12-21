@@ -1,11 +1,13 @@
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Optional
 import re
 import shlex
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
 import yaml
-from app.config_files import editing_config, write_yaml
 from pydantic import BaseModel, Field, field_validator
+
+from app.config_files import editing_config, write_yaml
 
 DEFAULT_ENV_RULES_PATH = Path("config/environment_rules.yaml")
 
@@ -50,7 +52,7 @@ class DiffRule(BaseModel):
     id: str
     pattern: str
     message: str
-    project_key: Optional[str] = None
+    project_key: str | None = None
 
     @field_validator("pattern")
     @classmethod
@@ -64,7 +66,7 @@ class CustomAuditRule(BaseModel):
     pattern: str
     extensions: list[str] = Field(default_factory=lambda: [".dart", ".py", ".ts", ".js"])
     description: str = ""
-    project_key: Optional[str] = None
+    project_key: str | None = None
 
     @field_validator("pattern")
     @classmethod
@@ -160,13 +162,13 @@ def record_rule_change(
     summary: str,
     before_yaml: str,
     after_yaml: str,
-    project_key: Optional[str] = None,
-    rule_type: Optional[str] = None,
-    rule_id: Optional[str] = None,
-    source_proposal_id: Optional[str] = None,
-    source_task_id: Optional[str] = None,
-    source_run_id: Optional[str] = None,
-) -> Optional[int]:
+    project_key: str | None = None,
+    rule_type: str | None = None,
+    rule_id: str | None = None,
+    source_proposal_id: str | None = None,
+    source_task_id: str | None = None,
+    source_run_id: str | None = None,
+) -> int | None:
     if db is None or before_yaml == after_yaml:
         return None
     from app.db.models import RuleChangeHistoryModel
@@ -183,7 +185,7 @@ def record_rule_change(
         before_yaml=before_yaml,
         after_yaml=after_yaml,
         rolled_back=False,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     db.add(entry)
     db.commit()
@@ -197,9 +199,9 @@ def add_custom_audit_rule(
     *,
     db=None,
     action: str = "manual_add",
-    source_proposal_id: Optional[str] = None,
-    source_task_id: Optional[str] = None,
-    source_run_id: Optional[str] = None,
+    source_proposal_id: str | None = None,
+    source_task_id: str | None = None,
+    source_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Bổ sung vĩnh viễn 1 luật quét/lint mới vào môi trường (Giai đoạn 5 -> nạp về Giai đoạn 1)."""
     cfg_path = Path(path if path is not None else DEFAULT_ENV_RULES_PATH)
@@ -242,9 +244,9 @@ def add_diff_rule(
     *,
     db=None,
     action: str = "manual_add",
-    source_proposal_id: Optional[str] = None,
-    source_task_id: Optional[str] = None,
-    source_run_id: Optional[str] = None,
+    source_proposal_id: str | None = None,
+    source_task_id: str | None = None,
+    source_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Bổ sung vĩnh viễn 1 luật chặn git diff mới (Giai đoạn 5 -> nạp về Giai đoạn 4A Verifier)."""
     cfg_path = Path(path if path is not None else DEFAULT_ENV_RULES_PATH)
@@ -286,11 +288,11 @@ def add_forbidden_path_pattern(
     path: Path | str | None = None,
     *,
     db=None,
-    project_key: Optional[str] = None,
+    project_key: str | None = None,
     action: str = "manual_add",
-    source_proposal_id: Optional[str] = None,
-    source_task_id: Optional[str] = None,
-    source_run_id: Optional[str] = None,
+    source_proposal_id: str | None = None,
+    source_task_id: str | None = None,
+    source_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Bổ sung vĩnh viễn 1 mẫu đường dẫn cấm chỉnh sửa (Giai đoạn 5 -> nạp về Giai đoạn 3 & 4)."""
     clean = (pattern or "").strip()
@@ -332,11 +334,11 @@ def add_extra_mechanical_check(
     path: Path | str | None = None,
     *,
     db=None,
-    project_key: Optional[str] = None,
+    project_key: str | None = None,
     action: str = "manual_add",
-    source_proposal_id: Optional[str] = None,
-    source_task_id: Optional[str] = None,
-    source_run_id: Optional[str] = None,
+    source_proposal_id: str | None = None,
+    source_task_id: str | None = None,
+    source_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Bổ sung vĩnh viễn 1 lệnh kiểm tra cơ học bắt buộc (Giai đoạn 5 -> nạp về Giai đoạn 3)."""
     tokens = shlex.split(command) if isinstance(command, str) else [str(t).strip() for t in command if str(t).strip()]
@@ -380,7 +382,7 @@ def delete_environment_rule(
     path: Path | str | None = None,
     *,
     db=None,
-    project_key: Optional[str] = None,
+    project_key: str | None = None,
 ) -> dict[str, Any]:
     """Xóa 1 luật khỏi config/environment_rules.yaml theo loại (audit_rule, diff_rule, forbidden_path, extra_check)."""
     cfg_path = Path(path if path is not None else DEFAULT_ENV_RULES_PATH)
@@ -451,7 +453,7 @@ def delete_environment_rule(
     }
 
 
-def list_rule_change_history(db, project_key: Optional[str] = None, limit: int = 40) -> list[dict[str, Any]]:
+def list_rule_change_history(db, project_key: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
     from app.db.models import RuleChangeHistoryModel
 
     q = db.query(RuleChangeHistoryModel)
@@ -530,7 +532,7 @@ def rollback_rule_change(
             if not still_present:
                 prop.status = "pending_review"
                 prop.decided_at = None
-                prop.updated_at = datetime.now(timezone.utc)
+                prop.updated_at = datetime.now(UTC)
     db.commit()
 
     rb_id = record_rule_change(

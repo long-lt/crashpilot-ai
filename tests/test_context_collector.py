@@ -241,7 +241,9 @@ def test_source_failure_preserves_last_good_tasks_until_successful_empty_read(tm
 
 def test_file_error_reaches_cycle_exit_code(tmp_path, monkeypatch):
     import sys
+
     import yaml
+
     from app import main
     file = tmp_path / "tasks.json"
     file.write_text("[")

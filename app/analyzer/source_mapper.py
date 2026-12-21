@@ -1,8 +1,7 @@
 import re
 from pathlib import Path
-from typing import Optional
-from pydantic import BaseModel, Field
 
+from pydantic import BaseModel, Field
 
 IGNORED_DIRS = {".git", "build", ".dart_tool", "node_modules", ".venv", "__pycache__", "Pods", ".gradle"}
 
@@ -10,22 +9,22 @@ IGNORED_DIRS = {".git", "build", ".dart_tool", "node_modules", ".venv", "__pycac
 class SourceLocation(BaseModel):
     file_name: str
     line_number: int
-    symbol: Optional[str] = None
-    resolved_path: Optional[str] = None
-    snippet: Optional[str] = None
+    symbol: str | None = None
+    resolved_path: str | None = None
+    snippet: str | None = None
 
 
 class DiagnosisReport(BaseModel):
     issue_id: str
     title: str
-    subtitle: Optional[str] = None
-    repository_path: Optional[str] = None
+    subtitle: str | None = None
+    repository_path: str | None = None
     repository_available: bool = False
     locations: list[SourceLocation] = Field(default_factory=list)
     markdown_report: str = ""
 
 
-def extract_file_line_refs(stack_trace: str, blame_file: Optional[str] = None, blame_line: Optional[int] = None) -> list[SourceLocation]:
+def extract_file_line_refs(stack_trace: str, blame_file: str | None = None, blame_line: int | None = None) -> list[SourceLocation]:
     """Extract (file_name, line_number) pairs from Firebase Crashlytics stack trace formats."""
     locations: list[SourceLocation] = []
     seen: set[tuple[str, int]] = set()
@@ -57,7 +56,7 @@ def extract_file_line_refs(stack_trace: str, blame_file: Optional[str] = None, b
     return locations
 
 
-def find_file_in_repo(repo_root: Path, file_name: str) -> Optional[Path]:
+def find_file_in_repo(repo_root: Path, file_name: str) -> Path | None:
     """Find a source file inside a local repository, skipping build/vendor directories."""
     if not repo_root.exists() or not repo_root.is_dir():
         return None
@@ -92,13 +91,13 @@ def read_code_snippet(file_path: Path, target_line: int, context_lines: int = 12
 def build_diagnosis_report(
     issue_id: str,
     title: str,
-    subtitle: Optional[str],
+    subtitle: str | None,
     stack_trace: str,
-    blame_file: Optional[str] = None,
-    blame_line: Optional[int] = None,
-    repository_path: Optional[str] = None,
-    app_version: Optional[str] = None,
-    os_version: Optional[str] = None,
+    blame_file: str | None = None,
+    blame_line: int | None = None,
+    repository_path: str | None = None,
+    app_version: str | None = None,
+    os_version: str | None = None,
 ) -> DiagnosisReport:
     """Build a structured crash diagnosis report, mapping stack frames to local source code if available."""
     repo_root = Path(repository_path).expanduser() if repository_path else None

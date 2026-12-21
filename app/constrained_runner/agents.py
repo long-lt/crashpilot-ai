@@ -1,15 +1,19 @@
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
+
 import yaml
-from app.config_files import write_yaml
 from pydantic import BaseModel, Field
+
+from app.config_files import write_yaml
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_AGENTS_CONFIG_PATH = Path("config/agents.yaml")
 
@@ -45,7 +49,7 @@ class PipelineAgentAssignment(BaseModel):
     role: str = "Primary"
     description: str = ""
     model: str = ""
-    track: Optional[str] = None
+    track: str | None = None
 
 
 def default_agent_profiles() -> dict[str, AgentProfile]:
@@ -83,7 +87,7 @@ def default_agent_profiles() -> dict[str, AgentProfile]:
     }
 
 
-def default_pipeline_steps(routing: Optional[dict[str, str]] = None) -> dict[str, list[PipelineAgentAssignment]]:
+def default_pipeline_steps(routing: dict[str, str] | None = None) -> dict[str, list[PipelineAgentAssignment]]:
     rt = routing or {}
     return {
         "collect_group": [
@@ -171,7 +175,7 @@ class ResolvedAgentCommand(BaseModel):
     label: str
     binary: str
     model: str = ""
-    resolved_binary: Optional[str] = None
+    resolved_binary: str | None = None
     installed: bool = False
     command: list[str] = Field(default_factory=list)
     timeout_sec: int = 300
@@ -202,9 +206,7 @@ def _parse_agy_models_output(stdout: str) -> list[str]:
             not clean
             or "fetching" in low
             or "please sign in" in low
-            or low.startswith("error:")
-            or low.startswith("available")
-            or low.startswith("default")
+            or low.startswith(("error:", "available", "default"))
             or clean.startswith("-")
         ):
             continue
@@ -229,7 +231,7 @@ def _profile_query(profile: AgentProfile, command: list[str], timeout: int) -> s
 def discover_agent_models(
     agent_id: str,
     binary: str,
-    resolved_path: Optional[str],
+    resolved_path: str | None,
     force_refresh: bool = False,
     profile: AgentProfile | None = None,
 ) -> tuple[list[str], str]:
@@ -269,7 +271,7 @@ def discover_agent_models(
                     if v and v not in models:
                         models.append(v)
             except Exception:
-                pass
+                logger.debug("Cannot read Claude model settings", exc_info=True)
         if base_url and api_key and profile.loopback_proxy_port:
             # Use an explicit CONNECT tunnel. Ambient proxy exclusions must not
             # create a direct connection when the configured proxy is unavailable.
@@ -307,7 +309,7 @@ def discover_agent_models(
                         if mid not in models:
                             models.append(mid)
             except Exception:
-                pass
+                logger.debug("Model discovery command failed", exc_info=True)
         if models and not detected_default:
             detected_default = models[0]
 
@@ -320,7 +322,7 @@ def discover_agent_models(
                     if val and "/" in val and " " not in val and val not in models:
                         models.append(val)
             except Exception:
-                pass
+                logger.debug("OpenCode model discovery failed", exc_info=True)
         if models and not detected_default:
             detected_default = models[0]
 
@@ -331,7 +333,7 @@ def discover_agent_models(
                 if res.returncode == 0:
                     models = _parse_agy_models_output(res.stdout or "")
             except Exception:
-                pass
+                logger.debug("Antigravity model discovery failed", exc_info=True)
         if models and not detected_default:
             detected_default = models[0]
 
@@ -352,7 +354,7 @@ def discover_agent_models(
                         if detected_default and detected_default not in models:
                             models.append(detected_default)
                 except Exception:
-                    pass
+                    logger.debug("Cannot read Codex configuration", exc_info=True)
             for cache_name in ("models_cache.json", "models_cache.codex_work_desktop.json"):
                 mc_file = cdir / cache_name
                 if mc_file.is_file():
@@ -363,7 +365,7 @@ def discover_agent_models(
                             if slug and item.get("visibility") != "hide" and slug not in models:
                                 models.append(slug)
                     except Exception:
-                        pass
+                        logger.debug("Cannot read Codex model cache", exc_info=True)
 
     if models:
         AGENT_MODELS_CACHE[agent_id] = (list(models), detected_default)
@@ -373,7 +375,7 @@ def discover_agent_models(
 def probe_cli_agent(
     agent_id: str,
     profile: AgentProfile,
-    model_override: Optional[str] = None,
+    model_override: str | None = None,
 ) -> dict:
     """Chạy kiểm tra thực tế (live health probe) xem CLI Agent và model đã chọn có phản hồi tốt không."""
     resolved = shutil.which(profile.binary)
@@ -437,6 +439,7 @@ def probe_cli_agent(
                 "checked_at": now_iso,
             }
         except Exception as exc:
+            logger.debug("CLI probe failed", exc_info=True)
             info = {
                 "status": "error",
                 "working": False,
@@ -514,6 +517,7 @@ def probe_cli_agent(
             "checked_at": now_iso,
         }
     except Exception as exc:
+        logger.debug("CLI probe failed", exc_info=True)
         info = {
             "status": "error",
             "working": False,
@@ -684,7 +688,7 @@ def _build_resolved_command(
 def resolve_agents_for_need(
     need: str,
     brief_path: Path,
-    settings: Optional[AgentSettings] = None,
+    settings: AgentSettings | None = None,
     attempt: int = 1,
     previous_error: str = "",
 ) -> list[ResolvedAgentCommand]:
@@ -696,7 +700,7 @@ def resolve_agents_for_need(
         return []
 
     prompt = build_agent_prompt(brief_path, attempt=attempt, previous_error=previous_error)
-    candidates: list[tuple[str, Optional[str]]] = [(primary_id, None)]
+    candidates: list[tuple[str, str | None]] = [(primary_id, None)]
     step_key = "validate_deliver" if route_key == "verify_fix" else "agent_execution"
     for item in cfg.pipeline_steps.get(step_key) or []:
         if item.track is None and item.agent_id and item.agent_id != "none":
@@ -720,10 +724,10 @@ def resolve_agents_for_need(
 def resolve_agent_for_need(
     need: str,
     brief_path: Path,
-    settings: Optional[AgentSettings] = None,
+    settings: AgentSettings | None = None,
     attempt: int = 1,
     previous_error: str = "",
-) -> Optional[ResolvedAgentCommand]:
+) -> ResolvedAgentCommand | None:
     """Chọn đúng CLI Agent theo nhu cầu (routing) và dựng mảng lệnh thực thi an toàn."""
     candidates = resolve_agents_for_need(
         need, brief_path, settings=settings, attempt=attempt, previous_error=previous_error
@@ -751,7 +755,7 @@ def build_verifier_prompt(brief_path: Path, diff_text: str) -> str:
 def resolve_verifier_agents(
     brief_path: Path,
     diff_text: str,
-    settings: Optional[AgentSettings] = None,
+    settings: AgentSettings | None = None,
 ) -> list[ResolvedAgentCommand]:
     """Trả về chuỗi Verifier Agent cho Bước 4 (primary + fallback agents thêm vào bước validate_deliver)."""
     cfg = settings or load_agent_settings()
@@ -759,7 +763,7 @@ def resolve_verifier_agents(
     if not primary_id or primary_id == "none":
         return []
     prompt = build_verifier_prompt(brief_path, diff_text)
-    candidates: list[tuple[str, Optional[str]]] = [(primary_id, None)]
+    candidates: list[tuple[str, str | None]] = [(primary_id, None)]
     for item in cfg.pipeline_steps.get("validate_deliver") or []:
         if item.track is None and item.agent_id and item.agent_id != "none":
             candidates.append((item.agent_id, (item.model or "").strip() or None))
@@ -782,8 +786,8 @@ def resolve_verifier_agents(
 def resolve_verifier_agent(
     brief_path: Path,
     diff_text: str,
-    settings: Optional[AgentSettings] = None,
-) -> Optional[ResolvedAgentCommand]:
+    settings: AgentSettings | None = None,
+) -> ResolvedAgentCommand | None:
     """Chọn Verifier Agent độc lập cho Bước 4 theo routing['verifier']."""
     candidates = resolve_verifier_agents(brief_path, diff_text, settings=settings)
     return candidates[0] if candidates else None
@@ -815,11 +819,11 @@ def resolve_step_agents(
     step_key: str,
     prompt: str,
     context_file: Path,
-    settings: Optional[AgentSettings] = None,
+    settings: AgentSettings | None = None,
 ) -> list[ResolvedAgentCommand]:
     """Trả về chuỗi CLI Agent được phân công cho Bước 1 (collect_group) hoặc Bước 2 (prepare_context)."""
     cfg = settings or load_agent_settings()
-    candidates: list[tuple[str, Optional[str]]] = []
+    candidates: list[tuple[str, str | None]] = []
     step_items = cfg.pipeline_steps.get(step_key)
     if step_items is not None:
         for item in step_items:

@@ -13,7 +13,6 @@ from urllib.request import urlopen
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -110,12 +109,12 @@ def test_cycle_lock_rejects_overlap_regardless_of_age_and_releases(tmp_path):
     with lock.open("w") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         os.utime(lock, (1, 1))
-        assert subprocess.run(["./run.sh", "cycle"], cwd=tmp_path).returncode == 75
-    assert subprocess.run(["./run.sh", "cycle"], cwd=tmp_path).returncode == 0
+        assert subprocess.run(["./run.sh", "cycle"], check=False, cwd=tmp_path).returncode == 75
+    assert subprocess.run(["./run.sh", "cycle"], check=False, cwd=tmp_path).returncode == 0
 
 
 def test_server_rejects_non_loopback_bind():
-    result = subprocess.run([sys.executable, "-m", "app.main", "serve", "--host", "0.0.0.0"],
+    result = subprocess.run([sys.executable, "-m", "app.main", "serve", "--host", "0.0.0.0"], check=False,
                             cwd=ROOT, capture_output=True, text=True, timeout=5)
     assert result.returncode == 2
     assert "loopback" in result.stderr
@@ -160,7 +159,7 @@ exec {shlex.quote(sys.executable)} "$@"
                     assert first_server.wait(timeout=10) is not None
                     wait_until(healthy, second_server)
                     assert second_server.pid != first_pid
-                    assert subprocess.run(["./run.sh", "stop"], cwd=tmp_path, env=env, timeout=10).returncode == 0
+                    assert subprocess.run(["./run.sh", "stop"], check=False, cwd=tmp_path, env=env, timeout=10).returncode == 0
                     assert second_server.wait(timeout=10) is not None
                 finally:
                     if second_server.poll() is None:
@@ -191,7 +190,7 @@ def test_run_sh_refuses_to_kill_foreign_listener(tmp_path):
             port = None
             while time.monotonic() < deadline and not port:
                 out = subprocess.run(
-                    ["lsof", "-nP", "-a", "-p", str(foreign.pid), "-iTCP", "-sTCP:LISTEN"],
+                    ["lsof", "-nP", "-a", "-p", str(foreign.pid), "-iTCP", "-sTCP:LISTEN"], check=False,
                     capture_output=True,
                     text=True,
                 ).stdout
@@ -207,7 +206,7 @@ def test_run_sh_refuses_to_kill_foreign_listener(tmp_path):
                 "CRASHPILOT_HOST": "127.0.0.1",
                 "CRASHPILOT_NO_OPEN": "1",
             }
-            res = subprocess.run(["./run.sh"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+            res = subprocess.run(["./run.sh"], check=False, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
             assert res.returncode == 1
             assert "tiến trình khác" in res.stdout
             assert foreign.poll() is None

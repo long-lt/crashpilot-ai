@@ -1,3 +1,10 @@
+from app.hardening.morning_sampler import (
+    decide_rule_proposal,
+    propose_rules_with_ai_agent,
+    sample_recent_runs,
+    serialize_rule_proposal,
+    sync_rule_proposals_to_db,
+)
 from app.hardening.rules_manager import (
     CustomAuditRule,
     DiffRule,
@@ -14,13 +21,6 @@ from app.hardening.rules_manager import (
     rollback_rule_change,
     save_environment_rules,
     target_stage_for_kind,
-)
-from app.hardening.morning_sampler import (
-    decide_rule_proposal,
-    propose_rules_with_ai_agent,
-    sample_recent_runs,
-    serialize_rule_proposal,
-    sync_rule_proposals_to_db,
 )
 
 __all__ = [

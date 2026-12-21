@@ -1,10 +1,9 @@
 import fcntl
 import hashlib
+import json
 import tempfile
 from contextlib import contextmanager
-import json
 from pathlib import Path
-from typing import Optional
 
 from app.context_collector.base import ContextEvent, EventCluster
 
@@ -105,7 +104,7 @@ class EventBufferQueue:
                 result.append(cluster)
         return result
 
-    def get_cluster(self, cluster_id: str) -> Optional[EventCluster]:
+    def get_cluster(self, cluster_id: str) -> EventCluster | None:
         clusters = self.load()
         for cluster in clusters:
             if cluster.cluster_id == cluster_id:

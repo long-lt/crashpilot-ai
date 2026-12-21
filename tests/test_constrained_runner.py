@@ -339,6 +339,7 @@ def test_auto_merge_reports_observed_pr_state(tmp_path, monkeypatch, state, expe
 
 def test_interrupted_report_recovery_requires_released_run_lock(tmp_path):
     import fcntl
+
     from app.constrained_runner.models import classify_run_status
 
     runner = ConstrainedFourStepRunner(tmp_path / "runs")
@@ -516,7 +517,7 @@ def test_agy_auth_scope_is_private_and_sdk_uses_its_own_git(tmp_path, monkeypatc
     for name in ["agy", "flutter", "dart"]:
         exe = bins / name
         exe.touch(mode=0o755)
-    options = dict(writable=True, inputs=[], variables={})
+    options = {"writable": True, "inputs": [], "variables": {}}
     with isolated_command(["agy"], repo, **options) as (_, env):
         private_scope = Path(env["HOME"]) / scope
         assert not private_scope.exists()  # Interactive credentials must stay outside.

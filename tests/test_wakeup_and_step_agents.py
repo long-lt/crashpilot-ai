@@ -2,6 +2,7 @@
 import plistlib
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 from app.constrained_runner.agents import (
     AgentProfile,
@@ -271,7 +272,7 @@ def test_execute_cluster_cli_uses_project_execution_config(monkeypatch, tmp_path
                 cluster_id = cl.cluster_id
                 track = type("T", (), {"value": "experimental"})()
                 overall_status = "VERIFIED_READY_FOR_PR"
-                steps = []
+                steps: ClassVar[list] = []
                 artifacts_dir = str(tmp_path)
 
             return DummyReport()

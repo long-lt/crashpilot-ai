@@ -3,34 +3,39 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.constrained_runner.models import classify_run_status, was_self_healed
 from app.db.models import DiscoveryCycleModel, TaskModel
 
+logger = logging.getLogger(__name__)
+
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _parse_iso(value: Any) -> Optional[datetime]:
+def _parse_iso(value: Any) -> datetime | None:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=UTC)
     if not value:
         return None
     try:
-        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        normalized = str(value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(normalized)
         return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
     except Exception:
+        logger.debug("Cannot parse task timestamp", exc_info=True)
         return None
 
 
-def infer_specialist(category_or_track: Optional[str]) -> str:
+def infer_specialist(category_or_track: str | None) -> str:
     val = str(category_or_track or "").strip().lower()
     if val in ("bug_fix", "crash", "bug"):
         return "bug_fix"
@@ -43,7 +48,7 @@ def infer_specialist(category_or_track: Optional[str]) -> str:
     return "experimental"
 
 
-def specialist_label(specialist: Optional[str], lang: str = "vi") -> str:
+def specialist_label(specialist: str | None, lang: str = "vi") -> str:
     sp = infer_specialist(specialist)
     labels = {
         "bug_fix": ("Bug Fix", "Bug Fix"),
@@ -114,7 +119,7 @@ WORKFLOW_STATUSES = (
 )
 
 
-def _is_missing_repo_run(run: Optional[dict[str, Any]]) -> bool:
+def _is_missing_repo_run(run: dict[str, Any] | None) -> bool:
     if not run:
         return False
     for s in run.get("steps") or []:
@@ -127,9 +132,9 @@ def _is_missing_repo_run(run: Optional[dict[str, Any]]) -> bool:
 
 
 def extract_failure_info(
-    latest_run: Optional[dict[str, Any]],
+    latest_run: dict[str, Any] | None,
     runs_dir: Path = Path("data/runs"),
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Trích xuất bước bị lỗi/chặn và lý do chi tiết thực tế để hiển thị & cho phép Retry từ bước đó."""
     if not latest_run or _is_missing_repo_run(latest_run):
         return None
@@ -211,7 +216,7 @@ def task_dispatch_blocked(task: TaskModel | None) -> bool:
 
 def map_workflow_status(
     task: TaskModel,
-    latest_run: Optional[dict[str, Any]] = None,
+    latest_run: dict[str, Any] | None = None,
 ) -> str:
     """Ánh xạ về 8 trạng thái chuẩn: TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELLED, BLOCKED, ON_HOLD, REOPENED."""
     raw = str(task.raw_status or "").strip().upper()
@@ -245,7 +250,7 @@ def map_workflow_status(
     return "TODO"
 
 
-def derive_task_status_from_run(run: Optional[dict[str, Any]]) -> tuple[str, str]:
+def derive_task_status_from_run(run: dict[str, Any] | None) -> tuple[str, str]:
     """Trả về (task_status, raw_status)."""
     if not run:
         return "ready", "TODO"
@@ -269,7 +274,7 @@ def derive_task_status_from_run(run: Optional[dict[str, Any]]) -> tuple[str, str
     return "ready", "TODO"
 
 
-def should_refresh_task_workflow(task: TaskModel, latest_run: Optional[dict[str, Any]]) -> bool:
+def should_refresh_task_workflow(task: TaskModel, latest_run: dict[str, Any] | None) -> bool:
     if task_dispatch_blocked(task):
         return False
     run_id = str((latest_run or {}).get("run_id") or "")
@@ -279,7 +284,7 @@ def should_refresh_task_workflow(task: TaskModel, latest_run: Optional[dict[str,
     return True
 
 
-def task_ui_status(task: TaskModel, latest_run: Optional[dict[str, Any]] = None) -> str:
+def task_ui_status(task: TaskModel, latest_run: dict[str, Any] | None = None) -> str:
     workflow = map_workflow_status(task, latest_run)
     if workflow in {"TODO", "REOPENED"}:
         return "pending"
@@ -294,7 +299,7 @@ def task_ui_status(task: TaskModel, latest_run: Optional[dict[str, Any]] = None)
     return "running"
 
 
-def effective_task_ui_status(task: TaskModel | None, latest_run: Optional[dict[str, Any]]) -> str:
+def effective_task_ui_status(task: TaskModel | None, latest_run: dict[str, Any] | None) -> str:
     if task is None or should_refresh_task_workflow(task, latest_run):
         status, raw = derive_task_status_from_run(latest_run)
         return task_ui_status(TaskModel(status=status, raw_status=raw), latest_run)
@@ -303,13 +308,13 @@ def effective_task_ui_status(task: TaskModel | None, latest_run: Optional[dict[s
 
 def sync_tasks_for_project(
     db: Session,
-    project_key: Optional[str],
+    project_key: str | None,
     clusters: list[dict[str, Any]],
     runs: list[dict[str, Any]],
     *,
     record_discovery: bool = False,
-    events_collected: Optional[int] = None,
-    sources_labels: Optional[list[str]] = None,
+    events_collected: int | None = None,
+    sources_labels: list[str] | None = None,
     discovery_status: str = "ok",
 ) -> list[TaskModel]:
     """Đồng bộ idempotent EventCluster + lịch sử Run vào bảng `tasks` (chống trùng lặp)."""
@@ -535,12 +540,13 @@ def sync_tasks_for_project(
 
 def serialize_task(
     task: TaskModel,
-    latest_run: Optional[dict[str, Any]] = None,
+    latest_run: dict[str, Any] | None = None,
     runs_count: int = 0,
 ) -> dict[str, Any]:
     try:
         sources = json.loads(task.sources_json or "[]")
     except Exception:
+        logger.debug("Cannot decode task sources", exc_info=True)
         sources = ["Crashlytics"]
     primary_source = sources[0] if sources else "Crashlytics"
     workflow_status = map_workflow_status(task, latest_run)
@@ -667,7 +673,7 @@ def extract_verification_matrix(run: dict[str, Any], runs_dir: Path = Path("data
     art_dir = runs_dir / run_id
 
     verified_patch_file = art_dir / "verified.patch"
-    verified_patch_sha: Optional[str] = s4_det.get("verified_patch_sha256")
+    verified_patch_sha: str | None = s4_det.get("verified_patch_sha256")
     if not verified_patch_sha and verified_patch_file.is_file():
         try:
             verified_patch_sha = hashlib.sha256(verified_patch_file.read_bytes()).hexdigest()[:16]

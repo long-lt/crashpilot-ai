@@ -1,7 +1,8 @@
 from abc import ABC, abstractmethod
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -34,13 +35,13 @@ class ContextEvent(BaseModel):
     title: str
     body: str = ""
     fingerprint: str = ""  # Dùng để gom cụm nguyên nhân gốc
-    blame_file: Optional[str] = None
-    blame_line: Optional[int] = None
+    blame_file: str | None = None
+    blame_line: int | None = None
     impact_count: int = 1  # Số events / số user báo cáo
-    source_url: Optional[str] = None
+    source_url: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
-    checklist_item: Optional[ChecklistItem] = None
-    collector_key: Optional[str] = None
+    checklist_item: ChecklistItem | None = None
+    collector_key: str | None = None
     collected_at: datetime = Field(default_factory=utc_now)
 
 
@@ -63,8 +64,8 @@ class EventCluster(BaseModel):
     total_users: int = 0  # Lower bound across issues; never sum overlapping populations.
     event_count: int = 0
     sources: list[str] = Field(default_factory=list)
-    blame_file: Optional[str] = None
-    blame_line: Optional[int] = None
+    blame_file: str | None = None
+    blame_line: int | None = None
     events: list[ContextEvent] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=utc_now)
 

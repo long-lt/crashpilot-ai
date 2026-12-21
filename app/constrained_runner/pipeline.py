@@ -1,7 +1,8 @@
-import fnmatch
 import fcntl
+import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -9,16 +10,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import yaml
-from datetime import datetime, UTC
-from pathlib import Path
-from typing import Optional
 
 from app.analyzer.source_mapper import build_diagnosis_report
-from app.constrained_runner.flutter_checks import sqlite_preflight
-from app.constrained_runner.isolation import run_agent
 from app.constrained_runner.agents import (
     AgentSettings,
     build_collect_triage_prompt,
@@ -27,6 +25,8 @@ from app.constrained_runner.agents import (
     resolve_agents_for_need,
     resolve_step_agents,
 )
+from app.constrained_runner.flutter_checks import sqlite_preflight
+from app.constrained_runner.isolation import run_agent
 from app.constrained_runner.models import (
     AgentTrack,
     ConstraintConfig,
@@ -38,14 +38,16 @@ from app.constrained_runner.runtime_verifier import run_runtime_verifier
 from app.constrained_runner.verifier import (
     PrGateOutcome,
     commit_push_and_create_pr,
-    observed_pr_state,
     detect_independent_verify_checks,
+    observed_pr_state,
     run_independent_verification,
     run_verifier_agent,
 )
 from app.context_collector.base import EventCategory, EventCluster
 from app.context_collector.sources.inbox_source import mark_checklist_done
 from app.hardening import load_environment_rules
+
+logger = logging.getLogger(__name__)
 
 
 def forbidden_path(name: str, pattern: str) -> bool:
@@ -107,14 +109,16 @@ def flutter_analysis_checks(worktree: Path, checks: list[list[str]]) -> list[lis
         return checks
     ordered = []
     for cmd in checks:
-        if len(cmd) >= 2 and Path(cmd[0]).name == "dart" and cmd[1] == "analyze":
-            if not ordered or ordered[-1][:3] != ["flutter", "pub", "get"]:
-                ordered.append(["flutter", "pub", "get", "--offline"])
+        if (
+            len(cmd) >= 2 and Path(cmd[0]).name == "dart" and cmd[1] == "analyze"
+            and (not ordered or ordered[-1][:3] != ["flutter", "pub", "get"])
+        ):
+            ordered.append(["flutter", "pub", "get", "--offline"])
         ordered.append(cmd)
     return ordered
 
 
-def bootstrap_flutter_worktree(source_repo: Path, worktree: Path) -> Optional[str]:
+def bootstrap_flutter_worktree(source_repo: Path, worktree: Path) -> str | None:
     """Khởi tạo .dart_tool/package_config.json cho worktree Flutter/Dart mới để dart analyze không báo lỗi giả."""
     if not (worktree / "pubspec.yaml").is_file():
         return None
@@ -125,7 +129,7 @@ def bootstrap_flutter_worktree(source_repo: Path, worktree: Path) -> Optional[st
     had_lock = (worktree / "pubspec.lock").is_file()
     lock_tracked = (
         subprocess.run(
-            ["git", "ls-files", "--error-unmatch", "pubspec.lock"],
+            ["git", "ls-files", "--error-unmatch", "pubspec.lock"], check=False,
             cwd=worktree,
             capture_output=True,
         ).returncode
@@ -143,11 +147,12 @@ def bootstrap_flutter_worktree(source_repo: Path, worktree: Path) -> Optional[st
     last_err = ""
     for cmd in pub_cmds:
         try:
-            res = subprocess.run(cmd, cwd=worktree, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(cmd, check=False, cwd=worktree, capture_output=True, text=True, timeout=60)
             if res.returncode == 0 and pkg_cfg.is_file():
                 break
             last_err = (res.stderr or res.stdout or "").strip()[-300:]
         except Exception as exc:
+            logger.debug("Flutter dependency setup failed", exc_info=True)
             last_err = str(exc)
 
     if not pkg_cfg.is_file() and (source_repo / ".dart_tool").is_dir():
@@ -155,9 +160,9 @@ def bootstrap_flutter_worktree(source_repo: Path, worktree: Path) -> Optional[st
 
     # Giữ cây Git sạch như ban đầu để tránh làm bẩn diff nếu pub get tự chạm vào pubspec.lock
     if lock_tracked:
-        subprocess.run(["git", "checkout", "--", "pubspec.lock"], cwd=worktree, capture_output=True)
+        subprocess.run(["git", "checkout", "--", "pubspec.lock"], check=False, cwd=worktree, capture_output=True)
     elif not had_lock and (worktree / "pubspec.lock").is_file():
-        ig = subprocess.run(["git", "check-ignore", "-q", "pubspec.lock"], cwd=worktree).returncode == 0
+        ig = subprocess.run(["git", "check-ignore", "-q", "pubspec.lock"], check=False, cwd=worktree).returncode == 0
         if not ig:
             (worktree / "pubspec.lock").unlink(missing_ok=True)
 
@@ -173,13 +178,13 @@ class ConstrainedFourStepRunner:
     Bước 4: Kiểm định độc lập & Cổng tạo PR (Independent Verification & PR Gate)
     """
 
-    def __init__(self, runs_dir: Path | str = "data/runs", agent_settings: Optional[AgentSettings] = None):
+    def __init__(self, runs_dir: Path | str = "data/runs", agent_settings: AgentSettings | None = None):
         self.runs_dir = Path(runs_dir)
         self._agent_settings = agent_settings
         self.on_report = None
 
     def run(
-        self, cluster: EventCluster, config: ConstraintConfig, task_id: Optional[str] = None
+        self, cluster: EventCluster, config: ConstraintConfig, task_id: str | None = None
     ) -> PipelineRunReport:
         if config.dry_run:
             with tempfile.TemporaryDirectory(prefix="crashpilot-preview-") as temp:
@@ -192,7 +197,7 @@ class ConstrainedFourStepRunner:
         cluster: EventCluster,
         config: ConstraintConfig,
         from_step: int,
-        task_id: Optional[str] = None,
+        task_id: str | None = None,
     ) -> PipelineRunReport:
         """Tiếp tục chạy lại từ đúng bước bị lỗi (3 hoặc 4) trên worktree hiện có thay vì chạy lại từ đầu."""
         if Path(run_id).name != run_id or run_id in {"", ".", ".."}:
@@ -282,7 +287,7 @@ class ConstrainedFourStepRunner:
             ).stdout.decode().strip()
 
         exists = subprocess.run(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False,
             cwd=owner, timeout=10,
         ).returncode == 0
         if exists:
@@ -318,14 +323,14 @@ class ConstrainedFourStepRunner:
         prev: PipelineRunReport,
         step1: StepResult,
         step2: StepResult,
-        prev_step3: Optional[StepResult],
+        prev_step3: StepResult | None,
         from_step: int,
         cluster: EventCluster,
         config: ConstraintConfig,
         artifacts_dir: Path,
         worktree: Path,
         brief_path: Path,
-        task_id: Optional[str],
+        task_id: str | None,
     ) -> PipelineRunReport:
         run_id = prev.run_id
         track = prev.track
@@ -436,7 +441,7 @@ class ConstrainedFourStepRunner:
         cluster: EventCluster,
         config: ConstraintConfig,
         preview: Path | None,
-        task_id: Optional[str] = None,
+        task_id: str | None = None,
     ) -> PipelineRunReport:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         run_id = f"run_{cluster.cluster_id}_{stamp}_{uuid4().hex[:12]}"
@@ -454,12 +459,12 @@ class ConstrainedFourStepRunner:
         preview: Path | None,
         run_id: str,
         artifacts_dir: Path,
-        task_id: Optional[str] = None,
+        task_id: str | None = None,
     ) -> PipelineRunReport:
         track = classify_track(cluster.category)
         steps: list[StepResult] = []
         verification_rounds: list[dict] = []
-        branch_name: Optional[str] = None
+        branch_name: str | None = None
 
         def mark_running(step_num: int, step_name: str) -> None:
             print(f"    [B{step_num}/4] Đang chạy: {step_name}...", flush=True)
@@ -646,7 +651,7 @@ class ConstrainedFourStepRunner:
             report = self.finish_checklist(cluster, report)
             if final_status in {"PUSHED_BRANCH", "PR_CREATED", "AUTO_MERGE_REQUESTED", "AUTO_MERGED"}:
                 subprocess.run(
-                    ["git", "worktree", "remove", str((artifacts_dir / "worktree").resolve())],
+                    ["git", "worktree", "remove", str((artifacts_dir / "worktree").resolve())], check=False,
                     cwd=Path(config.repository_path).expanduser(), capture_output=True, timeout=30,
                 )
         return report
@@ -698,7 +703,7 @@ class ConstrainedFourStepRunner:
 
     def step_1_guard_environment(
         self, cluster: EventCluster, config: ConstraintConfig, artifacts_dir: Path, preview: Path | None = None
-    ) -> tuple[StepResult, Optional[str]]:
+    ) -> tuple[StepResult, str | None]:
         repo_root = Path(config.repository_path).expanduser()
         if not config.repository_path or not repo_root.is_dir():
             return (
@@ -718,7 +723,7 @@ class ConstrainedFourStepRunner:
         is_git = (repo_root / ".git").exists()
         checked_out_branch = git_info.get("current_branch")
         available_branches = git_info.get("branches") or []
-        current_branch: Optional[str] = None
+        current_branch: str | None = None
         base_commit = None
         readiness = None
         if not config.dry_run:
@@ -730,19 +735,19 @@ class ConstrainedFourStepRunner:
             base_ref = f"refs/heads/{config.base_branch}"
             if is_git:
                 has_local = subprocess.run(
-                    ["git", "show-ref", "--verify", "--quiet", base_ref],
+                    ["git", "show-ref", "--verify", "--quiet", base_ref], check=False,
                     cwd=repo_root, capture_output=True, text=True,
                 ).returncode == 0
                 if not has_local:
                     remote_ref = f"refs/remotes/origin/{config.base_branch}"
                     has_remote = subprocess.run(
-                        ["git", "show-ref", "--verify", "--quiet", remote_ref],
+                        ["git", "show-ref", "--verify", "--quiet", remote_ref], check=False,
                         cwd=repo_root, capture_output=True, text=True,
                     ).returncode == 0
                     if has_remote:
                         base_ref = remote_ref
             checkout = subprocess.run(
-                ["git", "worktree", "add", "-b", current_branch, str(worktree), base_ref],
+                ["git", "worktree", "add", "-b", current_branch, str(worktree), base_ref], check=False,
                 cwd=repo_root, capture_output=True, text=True,
             ) if is_git else None
             if checkout is None or checkout.returncode:
@@ -949,10 +954,10 @@ class ConstrainedFourStepRunner:
         criteria = config.flutter_acceptance.get(cluster.cluster_id, [])
         if criteria:
             header_lines.extend(["", "## Kiểm thử nghiệm thu Flutter",
-                "Tạo widget test riêng cho từng yêu cầu với tên chính xác bên dưới. "
+                ("Tạo widget test riêng cho từng yêu cầu với tên chính xác bên dưới. "
                 "Dựng trạng thái dữ liệu, cuộn vào viewport và kiểm tra nội dung hiển thị. "
                 "Với tiêu chí bố cục, đo khung chữ, clipping và ellipsis ở đúng chiều rộng "
-                "hoặc đối chiếu golden. Chỉ tìm nhãn hoặc kiểm tra exception là chưa đủ.",
+                "hoặc đối chiếu golden. Chỉ tìm nhãn hoặc kiểm tra exception là chưa đủ."),
                 *[f"- {name}" for name in criteria]])
         brief_md = "\n".join(header_lines)
         brief_path = artifacts_dir / "brief.md"
@@ -1065,9 +1070,9 @@ class ConstrainedFourStepRunner:
         if used_ctx_agent:
             agent_suffix = f", agent={used_ctx_agent}"
         elif context_agent_info.get("timed_out"):
-            agent_suffix = f", fallback brief nháp (context agent timeout)"
+            agent_suffix = ", fallback brief nháp (context agent timeout)"
         elif context_agent_info.get("fallback"):
-            agent_suffix = f", fallback brief nháp (context agent lỗi)"
+            agent_suffix = ", fallback brief nháp (context agent lỗi)"
         else:
             agent_suffix = ""
         return (
@@ -1128,7 +1133,7 @@ class ConstrainedFourStepRunner:
             attempt = start_attempt + offset
             attempt_entry: dict = {"attempt": attempt, "executor": None, "checks": []}
 
-            exec_candidates: list[tuple[Optional[str], list[str], str, int]] = []
+            exec_candidates: list[tuple[str | None, list[str], str, int]] = []
             if config.executor_command and not config.dry_run:
                 exec_candidates = [(None, config.executor_command, "custom_executor", config.check_timeout_sec)]
                 agent_label = "custom_executor"
@@ -1189,6 +1194,7 @@ class ConstrainedFourStepRunner:
                             "stdout_tail": "", "stderr_tail": f"Hết thời gian sau {exec_timeout}s",
                         }
                     except Exception as exc:
+                        logger.debug("Executor failed", exc_info=True)
                         attempt_entry["executor"] = {
                             "agent": agent_label,
                             "exit_code": -1,
@@ -1217,7 +1223,7 @@ class ConstrainedFourStepRunner:
             for cmd in checks:
                 try:
                     if config.dry_run:
-                        res = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=config.check_timeout_sec)
+                        res = subprocess.run(cmd, check=False, cwd=repo_root, capture_output=True, text=True, timeout=config.check_timeout_sec)
                     else:
                         res = run_agent(cmd, repo_root, writable=True, inputs=[], variables={}, timeout=config.check_timeout_sec, log_path=brief_path.with_name("live.log"))
                     passed = res.returncode == 0
@@ -1234,6 +1240,7 @@ class ConstrainedFourStepRunner:
                         }
                     )
                 except Exception as exc:
+                    logger.debug("Mechanical check failed", exc_info=True)
                     all_passed = False
                     failed_outputs.append(f"$ {' '.join(cmd)}\n{exc}")
                     attempt_entry["checks"].append(
@@ -1268,6 +1275,7 @@ class ConstrainedFourStepRunner:
                                 continue
                             failed_outputs.append(f"$ {' '.join(online_cmd)}\n{online_tail}")
                         except Exception as exc:
+                            logger.debug("Online package retry failed", exc_info=True)
                             failed_outputs.append(f"$ {' '.join(online_cmd)}\n{exc}")
                             attempt_entry["checks"].append(
                                 {"cmd": " ".join(online_cmd), "exit_code": -1, "passed": False, "output_tail": str(exc)}
@@ -1301,14 +1309,14 @@ class ConstrainedFourStepRunner:
         cluster: EventCluster,
         track: AgentTrack,
         config: ConstraintConfig,
-        branch_name: Optional[str],
+        branch_name: str | None,
         brief_path: Path,
         step3: StepResult,
         artifacts_dir: Path,
-        base_commit: Optional[str] = None,
+        base_commit: str | None = None,
         attempt_no: int = 1,
         expected_patch_sha256: str | None = None,
-    ) -> tuple[StepResult, str, Optional[str], str]:
+    ) -> tuple[StepResult, str, str | None, str]:
         repo_root = Path(config.repository_path).expanduser()
         env_rules = load_environment_rules().for_project(cluster.project_key)
         changed_files: list[str] = []
@@ -1339,7 +1347,7 @@ class ConstrainedFourStepRunner:
                             git("read-tree", head, env=env)
                     git("add", "-A", "--", ".", ":!.local_flutter", ":!.tmp_config", ":!.tmp_home", env=env)
                     for scratch_dir in (".local_flutter", ".tmp_config", ".tmp_home"):
-                        subprocess.run(["git", "reset", "-q", "HEAD", "--", scratch_dir], cwd=repo_root, env=env, capture_output=True)
+                        subprocess.run(["git", "reset", "-q", "HEAD", "--", scratch_dir], check=False, cwd=repo_root, env=env, capture_output=True)
                     tree = git("write-tree", env=env).strip()
                 args = ("--no-ext-diff", "--no-renames", head, tree)
                 changed_files = git("diff", "--name-only", "-z", *args).split("\0")[:-1]
@@ -1386,7 +1394,7 @@ class ConstrainedFourStepRunner:
                 summary="Bản vá khác lần thử trước. Hãy chạy lại Bước 3 để kiểm tra thay đổi.",
                 details={"patch_sha256": expected_patch_sha256, "changed_files": changed_files},
             ), "BLOCKED", None, ""
-        attempt_patch_name: Optional[str] = None
+        attempt_patch_name: str | None = None
         if diff_bytes:
             att_patch = artifacts_dir / f"attempt_{attempt_no}.patch"
             att_patch.write_bytes(diff_bytes)
@@ -1568,7 +1576,7 @@ class ConstrainedFourStepRunner:
         pr_body_path = artifacts_dir / "pr_body.md"
         pr_body_path.write_text(pr_body, encoding="utf-8")
 
-        pr_url: Optional[str] = None
+        pr_url: str | None = None
         pr_details: dict = {}
         if changed_files and not config.dry_run and config.auto_create_pr and branch_name:
             pr_title = f"fix(crashpilot): {cluster.title[:65]} [{cluster.cluster_id}]"
@@ -1679,7 +1687,7 @@ class ConstrainedFourStepRunner:
             step.details["final_status"] = status
             step.status = StepStatus.PASSED
             step.summary = status
-            subprocess.run(["git", "worktree", "remove", str(checkout)], cwd=report.repository_path, capture_output=True)
+            subprocess.run(["git", "worktree", "remove", str(checkout)], check=False, cwd=report.repository_path, capture_output=True)
             if any(event.checklist_item for event in cluster.events):
                 step.details["processing_status"] = status
                 report.overall_status = "CHECKLIST_UPDATE_PENDING"
@@ -1725,15 +1733,15 @@ class ConstrainedFourStepRunner:
         cluster: EventCluster,
         track: AgentTrack,
         config: ConstraintConfig,
-        branch_name: Optional[str],
+        branch_name: str | None,
         overall_status: str,
         steps: list[StepResult],
         artifacts_dir: Path,
-        current_step: Optional[int] = None,
-        current_step_name: Optional[str] = None,
-        pr_url: Optional[str] = None,
-        task_id: Optional[str] = None,
-        verification_rounds: Optional[list[dict]] = None,
+        current_step: int | None = None,
+        current_step_name: str | None = None,
+        pr_url: str | None = None,
+        task_id: str | None = None,
+        verification_rounds: list[dict] | None = None,
     ) -> PipelineRunReport:
         acceptance = dict.fromkeys(config.flutter_acceptance.get(cluster.cluster_id, []), "not_run")
         for step in steps:
@@ -1779,13 +1787,13 @@ class ConstrainedFourStepRunner:
         cluster: EventCluster,
         track: AgentTrack,
         config: ConstraintConfig,
-        branch_name: Optional[str],
+        branch_name: str | None,
         overall_status: str,
         steps: list[StepResult],
         artifacts_dir: Path,
-        pr_url: Optional[str] = None,
-        task_id: Optional[str] = None,
-        verification_rounds: Optional[list[dict]] = None,
+        pr_url: str | None = None,
+        task_id: str | None = None,
+        verification_rounds: list[dict] | None = None,
     ) -> PipelineRunReport:
         # Giữ lại worktree và branch cho các trạng thái cần retry/kiểm định hoặc đã sẵn sàng PR.
         # Mặc định giữ worktree khi fail để cho phép retry từ đúng bước lỗi; chỉ dọn dẹp khi cleanup_on_failure=True.
@@ -1812,11 +1820,11 @@ class ConstrainedFourStepRunner:
                 owner = Path(config.repository_path).expanduser()
                 base = steps[0].details.get("base_commit")
                 if checkout.exists():
-                    subprocess.run(["git", "worktree", "remove", "--force", str(checkout)],
+                    subprocess.run(["git", "worktree", "remove", "--force", str(checkout)], check=False,
                                    cwd=owner, capture_output=True, timeout=30)
                 if base and not checkout.exists():
                     # Compare-and-delete only an unmodified generated branch.
-                    subprocess.run(["git", "update-ref", "-d", f"refs/heads/{branch_name}", base],
+                    subprocess.run(["git", "update-ref", "-d", f"refs/heads/{branch_name}", base], check=False,
                                    cwd=owner, capture_output=True, timeout=15)
         return self._write_report(
             run_id=run_id,
@@ -1869,5 +1877,6 @@ class ConstrainedFourStepRunner:
                         execution.summary = "Lượt Live trước đây đã bỏ qua executor."
                 reports.append(report)
             except Exception:
+                logger.debug("Skipping unreadable run report", exc_info=True)
                 continue
         return sorted(reports, key=lambda report: report.created_at, reverse=True)

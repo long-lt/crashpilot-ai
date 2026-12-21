@@ -7,12 +7,13 @@ Thực hiện đúng vòng phản hồi khép kín trên sơ đồ `kien truc.sv
 """
 from __future__ import annotations
 
-from datetime import datetime, UTC
 import json
+import logging
 import re
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from app.constrained_runner.agents import (
     AgentSettings,
@@ -20,7 +21,11 @@ from app.constrained_runner.agents import (
     load_agent_settings,
 )
 from app.constrained_runner.isolation import run_agent
-from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, was_self_healed
+from app.constrained_runner.models import (
+    COMPLETED_RUN_STATUSES,
+    FAILED_RUN_STATUSES,
+    was_self_healed,
+)
 from app.hardening.rules_manager import (
     CustomAuditRule,
     DiffRule,
@@ -33,6 +38,8 @@ from app.hardening.rules_manager import (
     load_environment_rules,
     target_stage_for_kind,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _run_sort_key_from_path(report_file: Path) -> str:
@@ -57,6 +64,7 @@ def _load_raw_run_reports(runs_dir: Path, limit: int = 30) -> list[dict[str, Any
             if isinstance(data, dict):
                 reports.append(data)
         except Exception:
+            logger.debug("Skipping unreadable run report", exc_info=True)
             continue
         if len(reports) >= limit:
             break
@@ -205,7 +213,7 @@ def sample_recent_runs(
     env_rules_path: Path | str | None = None,
     limit: int = 25,
     project_key: str | None = None,
-    preloaded_reports: Optional[list[dict[str, Any]]] = None,
+    preloaded_reports: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Lấy mẫu kiểm tra các lượt chạy gần nhất và đề xuất nâng cấp luật môi trường (Giai đoạn 5)."""
     rdir = Path(runs_dir)
@@ -302,7 +310,7 @@ def _validate_ai_proposals(
 def propose_rules_with_ai_agent(
     runs_dir: Path | str = "data/runs",
     env_rules_path: Path | str | None = None,
-    agent_settings: Optional[AgentSettings] = None,
+    agent_settings: AgentSettings | None = None,
     limit: int = 15,
     project_key: str | None = None,
 ) -> dict[str, Any]:
@@ -375,6 +383,7 @@ def propose_rules_with_ai_agent(
                 if isinstance(parsed, list):
                     ai_props = _validate_ai_proposals(parsed, rules, project_key)
             except Exception:
+                logger.debug("Cannot parse proposed rules", exc_info=True)
                 ai_props = []
 
         merged = list(sampled["proposals"])
@@ -415,9 +424,9 @@ def sync_rule_proposals_to_db(
     db,
     proposals: list[dict[str, Any]],
     *,
-    project_key: Optional[str] = None,
-    task_by_cluster: Optional[dict[str, str]] = None,
-    task_by_run: Optional[dict[str, str]] = None,
+    project_key: str | None = None,
+    task_by_cluster: dict[str, str] | None = None,
+    task_by_run: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Lưu bền vững các Rule Proposals vào SQLite, gắn Source Task & Source Run, giữ nguyên trạng thái đã duyệt/từ chối."""
     from app.db.models import RuleProposalModel
@@ -506,10 +515,12 @@ def serialize_rule_proposal(r) -> dict[str, Any]:
     try:
         payload = json.loads(r.payload_json or "{}")
     except Exception:
+        logger.debug("Cannot decode rule payload", exc_info=True)
         payload = {}
     try:
         s_runs = json.loads(r.source_runs_json or "[]")
     except Exception:
+        logger.debug("Cannot decode source runs", exc_info=True)
         s_runs = []
     return {
         "proposal_id": r.proposal_id,

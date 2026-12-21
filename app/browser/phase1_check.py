@@ -1,10 +1,13 @@
 import asyncio
 import json
-from datetime import datetime, UTC
+import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 from app.browser.session import FirebaseBrowser
 from app.config import Settings, load_projects
+
+logger = logging.getLogger(__name__)
 
 
 async def run() -> None:
@@ -34,6 +37,7 @@ async def run() -> None:
             try:
                 body_text = (await page.locator("body").inner_text(timeout=8000))[:1200]
             except Exception as exc:
+                logger.debug("Cannot read page text", exc_info=True)
                 body_text = f"Could not read visible page text: {exc}"
 
             snapshot_dir = Path("data/snapshots")

@@ -11,7 +11,7 @@ import asyncio
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -115,7 +115,7 @@ def cycle(**kwargs):
 
 
 def test_get_and_preview(sandbox):
-    project, repo, task, sessions, client = sandbox
+    _project, repo, task, _sessions, client = sandbox
     for url in ["/", "/api/health", "/api/dashboard/overview", "/api/projects/one/overview"]:
         response = client.get(url)
         print(url, response.status_code)
@@ -129,7 +129,7 @@ def test_get_and_preview(sandbox):
 
 
 def test_scheduled_subset(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, _repo, task, _sessions, _client = sandbox
     second_file = task.with_name("two.md")
     second_file.write_text("- [ ] Another task\n")
     second_project = {
@@ -143,7 +143,7 @@ def test_scheduled_subset(sandbox):
     before = sorted(item.project_key for item in queue.load())
     assert before == ["one", "two"]
     queue.store_path.with_name("scan_state.json").write_text(
-        json.dumps({"two": datetime.now(timezone.utc).isoformat()})
+        json.dumps({"two": datetime.now(UTC).isoformat()})
     )
     cycle(respect_schedule=True, discovery_only=True)
     after = sorted(item.project_key for item in queue.load())
@@ -152,7 +152,7 @@ def test_scheduled_subset(sandbox):
 
 
 def test_manual_status(sandbox):
-    project, repo, task, sessions, client = sandbox
+    _project, _repo, _task, _sessions, client = sandbox
     cycle(discovery_only=True)
     response = client.patch("/api/tasks/TASK-1001", json={"workflow_status": "ON_HOLD"})
     assert response.status_code == 200, response.text
@@ -164,7 +164,7 @@ def test_manual_status(sandbox):
 
 
 def test_cancelled_execution(sandbox):
-    project, repo, task, sessions, client = sandbox
+    _project, _repo, _task, _sessions, client = sandbox
     cycle(discovery_only=True)
     response = client.patch("/api/tasks/TASK-1001", json={"workflow_status": "CANCELLED"})
     assert response.status_code == 200, response.text
@@ -176,7 +176,7 @@ def test_cancelled_execution(sandbox):
 
 
 def test_firebase_fail(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, _repo, _task, sessions, _client = sandbox
     project["sources"] = [{"type": "crashlytics", "enabled": True}]
     project["firebase_project_id"] = "example"
     save_projects_config([project])
@@ -208,7 +208,7 @@ def test_firebase_fail(sandbox):
 
 
 def test_pr_states(sandbox):
-    project, repo, task, sessions, client = sandbox
+    _project, _repo, _task, sessions, _client = sandbox
     cycle(discovery_only=True)
     clusters = [item.model_dump(mode="json") for item in EventBufferQueue().load()]
     observed = []
@@ -229,7 +229,7 @@ def test_pr_states(sandbox):
 
 
 def test_retry_missing_cluster(sandbox):
-    project, repo, task, sessions, client = sandbox
+    _project, _repo, _task, _sessions, client = sandbox
     cycle(discovery_only=True)
     EventBufferQueue().save([])
     response = client.post("/api/tasks/TASK-1001/retry-step?project_key=one", json={"from_step": 3})
@@ -258,7 +258,7 @@ def prepare_live_run(project, executor="mock-edit", **kwargs):
 
 
 def test_successful_retry_finishes_checklist(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, _repo, task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(
         project, mechanical_checks=[["mock-check"]], verify_commands=[["verify"]]
     )
@@ -283,7 +283,7 @@ def test_successful_retry_finishes_checklist(sandbox):
 
 
 def test_normal_checklist(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, repo, task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(project, mechanical_checks=[["mock-check"]])
     with patch.object(pipeline, "run_agent", side_effect=_executor):
         run = runner.run(cluster, cfg)
@@ -294,7 +294,7 @@ def test_normal_checklist(sandbox):
 
 def test_policy_empty_patch_should_not_finish_fix(sandbox):
     """Proposed policy for a requested code fix with no task-specific evidence."""
-    project, repo, task, sessions, client = sandbox
+    project, _repo, task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(
         project, executor="mock-noop", mechanical_checks=[["mock-check"]]
     )
@@ -305,7 +305,7 @@ def test_policy_empty_patch_should_not_finish_fix(sandbox):
 
 
 def test_no_evidence_keep_patch(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, _repo, _task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(project)
     with patch.object(pipeline, "run_agent", side_effect=_executor):
         old = runner.run(cluster, cfg)
@@ -337,7 +337,7 @@ def test_policy_crashlytics_enabled_after_edit(sandbox):
     """Proposed parity with create for a source that was disabled by default."""
     from app.config import project_sources
 
-    project, repo, task, sessions, client = sandbox
+    _project, repo, _task, _sessions, client = sandbox
     response = client.post(
         "/api/settings/projects", json={"key": "late", "repository_path": str(repo)}
     )
@@ -358,13 +358,13 @@ def test_saved_cluster_round_trip(sandbox):
 
     from app.context_collector.base import EventCluster
 
-    project, repo, task, sessions, client = sandbox
+    _project, repo, _task, _sessions, _client = sandbox
     cluster = cycle(discovery_only=True).collection.clusters[0]
     runner = ConstrainedFourStepRunner(agent_settings=AgentSettings(enable_agent_execution=True))
     cfg = ConstraintConfig(repository_path=str(repo), dry_run=False)
     folder = Path("data/runs/check-triage")
     folder.mkdir(parents=True)
-    step, branch = runner.step_1_guard_environment(cluster, cfg, folder)
+    step, _branch = runner.step_1_guard_environment(cluster, cfg, folder)
     with patch.object(pipeline, "resolve_step_agents", return_value=[]):
         runner._run_step1_triage_agent(
             cluster, pipeline.classify_track(cluster.category), cfg, step, folder
@@ -378,7 +378,7 @@ def test_saved_cluster_round_trip(sandbox):
 
 
 def test_live_check_prevents_delivery(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, _repo, task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(
         project, mechanical_checks=[["mock-check"]], verify_commands=[["verify"]]
     )
@@ -399,7 +399,7 @@ def test_live_check_prevents_delivery(sandbox):
 
 def test_policy_create_preserves_delivery_settings(sandbox):
     """Expect the same explicit policy fields to be honored on create and edit."""
-    project, repo, task, sessions, client = sandbox
+    _project, repo, _task, _sessions, client = sandbox
     opts = {
         "protected_branches": ["main", "release/*"],
         "max_retries": 0,
@@ -419,7 +419,7 @@ def test_ios_missing_pid(sandbox):
 
     from app.constrained_runner import runtime_verifier as rv
 
-    project, repo, task, sessions, client = sandbox
+    _project, repo, _task, _sessions, _client = sandbox
     bundle = repo / "build/ios/iphonesimulator/Runner.app"
     bundle.mkdir(parents=True)
     (bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "example.test"}))
@@ -450,7 +450,7 @@ def test_ios_missing_pid(sandbox):
 
 
 def test_source_failure_keeps_last_queue(sandbox):
-    project, repo, task, sessions, client = sandbox
+    _project, _repo, task, _sessions, _client = sandbox
     first = cycle(discovery_only=True)
     task.unlink()
     latest = cycle()
@@ -462,7 +462,7 @@ def test_source_failure_keeps_last_queue(sandbox):
 def test_mobile_timeout_is_recorded(sandbox):
     from app.constrained_runner.models import RuntimeVerifierConfig
 
-    project, repo, task, sessions, client = sandbox
+    project, _repo, _task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(
         project,
         mechanical_checks=[["mock-check"]],
@@ -492,7 +492,7 @@ def test_mobile_timeout_is_recorded(sandbox):
 def test_protected_base_keeps_auto_merge_off(sandbox):
     from app.constrained_runner.verifier import PrGateOutcome
 
-    project, repo, task, sessions, client = sandbox
+    project, _repo, _task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(
         project, mechanical_checks=[["mock-check"]], verify_commands=[["verify"]]
     )
@@ -514,7 +514,7 @@ def test_protected_base_keeps_auto_merge_off(sandbox):
 
 
 def test_changed_checklist_preserved(sandbox):
-    project, repo, task, sessions, client = sandbox
+    project, _repo, task, _sessions, _client = sandbox
     cluster, runner, cfg = prepare_live_run(project, mechanical_checks=[["mock-check"]])
     changed = "- [ ] New task on the same line\n"
     task.write_text(changed)

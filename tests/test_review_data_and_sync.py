@@ -1,7 +1,7 @@
 """CrashPilot review regressions with disposable SQLite and a fake Firebase source."""
 import asyncio
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -158,7 +158,7 @@ def test_upgrade_preserves_legacy_links_and_does_not_guess_app(db_env):
 
 
 def test_task_trend_counting_projects_retries_and_preview():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     old = now - timedelta(days=12)
     yesterday = now - timedelta(days=1)
     tasks = [TaskModel(project_key="game", cluster_id="old", created_at=old)]
@@ -166,8 +166,8 @@ def test_task_trend_counting_projects_retries_and_preview():
                  "events": [{"collected_at": yesterday.isoformat()}], "updated_at": now.isoformat()}]
 
     def run(project, cluster, ts, *, dry=False):
-        return dict(project_key=project, cluster_id=cluster, dry_run=dry,
-                    finished_at=ts.isoformat(), overall_status="VERIFIED_NO_CHANGES")
+        return {"project_key": project, "cluster_id": cluster, "dry_run": dry,
+                    "finished_at": ts.isoformat(), "overall_status": "VERIFIED_NO_CHANGES"}
 
     runs = [
         run("game", "old", now), run("game", "old", old),
@@ -229,8 +229,8 @@ def test_manual_only_worker_after_optional_startup(monkeypatch):
 
 
 def test_resync_excludes_superseded_legacy_crash_from_live_queue(db_env, monkeypatch):
-    from app.context_collector.sources import crashlytics_source as source
     from app.context_collector.queue import EventBufferQueue
+    from app.context_collector.sources import crashlytics_source as source
     from app.db.repository import get_all_issues
 
     _, sessions = db_env

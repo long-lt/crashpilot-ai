@@ -3,7 +3,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.db.database import Base
-from app.db.repository import save_or_update_issue, save_crash_detail, sync_projects, get_all_issues
+from app.db.repository import get_all_issues, save_crash_detail, save_or_update_issue, sync_projects
 from app.models.issue import CrashDetail, CrashIssue, StackFrame
 
 
@@ -159,8 +159,9 @@ def test_unresolved_rows_never_overwrite_provider_evidence_by_title(db_session):
 
 
 def test_sqlite_runtime_and_indexes(tmp_path):
-    from app.db.database import sqlite_defaults
     import sqlite3
+
+    from app.db.database import sqlite_defaults
     with sqlite3.connect(tmp_path / "db") as db:
         sqlite_defaults(db, None)
         for key, expected in {"foreign_keys": 1, "journal_mode": "wal", "busy_timeout": 5000}.items():

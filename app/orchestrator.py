@@ -9,10 +9,11 @@ Luồng tự động trong 1 chu trình:
 import asyncio
 import fnmatch
 import json
+import logging
 import tempfile
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
+
 from pydantic import BaseModel, Field
 
 from app.collector import sync_crashlytics
@@ -33,9 +34,11 @@ from app.context_collector.sources import (
     FileInputContextSource,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class CycleSummary(BaseModel):
-    sync_results: Optional[dict] = None
+    sync_results: dict | None = None
     collection: CollectionResult
     runs: list[PipelineRunReport] = Field(default_factory=list)
     login_required: bool = False
@@ -49,7 +52,7 @@ def build_collector_from_projects(
     manager = ContextCollectorManager(queue=EventBufferQueue(store_path=store_path))
     crash_projects = set()
     code_audit_repos: dict[str, str] = {}
-    file_inputs: list[tuple[str, str, str, Optional[str]]] = []  # (path, project_key, category, custom_name)
+    file_inputs: list[tuple[str, str, str, str | None]] = []  # (path, project_key, category, custom_name)
     seen_file_keys: set[tuple[str, str]] = set()
 
     for proj in projects:
@@ -100,6 +103,7 @@ def _load_scan_state(path: Path) -> dict[str, str]:
         data = json.loads(path.read_text(encoding="utf-8"))
         return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
     except Exception:
+        logger.debug("Cannot load scan state", exc_info=True)
         return {}
 
 
@@ -116,16 +120,18 @@ def _is_project_due(proj: dict, scan_state: dict[str, str], now: datetime) -> bo
     if not raw_last:
         return True
     try:
-        last_dt = datetime.fromisoformat(raw_last.replace("Z", "+00:00"))
+        normalized = raw_last.replace("Z", "+00:00")
+        last_dt = datetime.fromisoformat(normalized)
         if last_dt.tzinfo is None:
             last_dt = last_dt.replace(tzinfo=UTC)
         return (now - last_dt).total_seconds() >= interval_min * 60
     except Exception:
+        logger.debug("Cannot determine last scan time", exc_info=True)
         return True
 
 
 async def run_autopilot_cycle(
-    projects_file: Optional[str] = None,
+    projects_file: str | None = None,
     fetch_details_limit: int = 5,
     headless: bool = True,
     skip_browser_sync: bool = False,
@@ -173,7 +179,7 @@ async def run_autopilot_cycle(
     manager, has_crashlytics = build_collector_from_projects(projects, store_path=store_path)
 
     # --- GIAI ĐOẠN 1A: Kéo dữ liệu nguồn trực tiếp (Firebase Crashlytics) ---
-    sync_results: Optional[dict] = None
+    sync_results: dict | None = None
     login_required = False
     failed_crashlytics: dict[str, str] = {}
     if has_crashlytics and not skip_browser_sync and not has_target_clusters:
@@ -259,7 +265,7 @@ async def run_autopilot_cycle(
     print("\n>>> [Giai đoạn 3/3] Điều phối tự động qua Quy trình 4 bước (Môi trường ràng buộc)...")
     latest_by_cluster: dict[tuple[str, str], PipelineRunReport] = {}
     refreshed_merge = False
-    consecutive_failures: dict[tuple[str, str], tuple[int, Optional[str]]] = {}
+    consecutive_failures: dict[tuple[str, str], tuple[int, str | None]] = {}
     counting_streak: set[tuple[str, str]] = set()
     blocked_project_repos: set[tuple[str, str]] = set()
     aliases = EventBufferQueue.history_aliases(collection.clusters)
@@ -393,14 +399,16 @@ async def run_autopilot_cycle(
                 cur_head = None
                 try:
                     import subprocess as _sp
-                    cur_head = _sp.check_output(
+                    cur_head = (await asyncio.to_thread(
+                        _sp.check_output,
                         ["git", "rev-parse", f"refs/heads/{exec_cfg.get('base_branch', 'main')}"],
                         cwd=Path(repo_path).expanduser(),
                         stderr=_sp.DEVNULL,
                         text=True,
                         timeout=5,
-                    ).strip()
+                    )).strip()
                 except Exception:
+                    logger.debug("Cannot resolve project base branch", exc_info=True)
                     cur_head = None
                 if failed_base and cur_head == failed_base:
                     print(

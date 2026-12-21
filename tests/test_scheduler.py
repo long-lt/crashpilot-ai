@@ -40,7 +40,9 @@ def test_trigger_now_runs_sync_and_records_real_exit_status(monkeypatch):
 
 def test_scoped_request_reaches_cycle_command_and_cannot_be_overwritten(monkeypatch, tmp_path):
     from types import SimpleNamespace
-    from app import config, scheduler as module
+
+    from app import config
+    from app import scheduler as module
     from app.api import server
     from app.context_collector import EventBufferQueue
 
@@ -80,6 +82,7 @@ def test_scoped_request_reaches_cycle_command_and_cannot_be_overwritten(monkeypa
 def test_stop_forces_stuck_process_group(tmp_path, monkeypatch):
     import signal
     from types import SimpleNamespace
+
     from app import scheduler as module
 
     async def scenario():

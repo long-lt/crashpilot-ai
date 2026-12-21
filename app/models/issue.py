@@ -1,5 +1,5 @@
-from datetime import datetime, UTC
-from typing import Optional
+from datetime import UTC, datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -9,10 +9,10 @@ def utc_now() -> datetime:
 
 class StackFrame(BaseModel):
     index: int = 0
-    package_or_binary: Optional[str] = None
-    file_path: Optional[str] = None
-    line_number: Optional[int] = None
-    symbol_name: Optional[str] = None
+    package_or_binary: str | None = None
+    file_path: str | None = None
+    line_number: int | None = None
+    symbol_name: str | None = None
     is_app_code: bool = False
     raw_text: str = ""
 
@@ -21,15 +21,15 @@ class CrashIssue(BaseModel):
     issue_id: str
     project_key: str
     firebase_project_id: str
-    platform: Optional[str] = None
+    platform: str | None = None
     title: str
-    subtitle: Optional[str] = None
+    subtitle: str | None = None
     issue_type: str = "fatal"  # fatal, non_fatal, anr
     status: str = "open"       # open, closed, muted
     events_count: int = 0
     users_count: int = 0
-    first_seen: Optional[str] = None
-    last_seen: Optional[str] = None
+    first_seen: str | None = None
+    last_seen: str | None = None
     issue_url: str
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -37,14 +37,14 @@ class CrashIssue(BaseModel):
 
 class CrashDetail(BaseModel):
     issue_id: str
-    event_id: Optional[str] = None
-    timestamp: Optional[str] = None
-    app_version: Optional[str] = None
-    os_version: Optional[str] = None
-    device_model: Optional[str] = None
+    event_id: str | None = None
+    timestamp: str | None = None
+    app_version: str | None = None
+    os_version: str | None = None
+    device_model: str | None = None
     stack_trace_raw: str = ""
     frames: list[StackFrame] = Field(default_factory=list)
-    blame_file: Optional[str] = None
-    blame_line: Optional[int] = None
+    blame_file: str | None = None
+    blame_line: int | None = None
     logs: list[str] = Field(default_factory=list)
     keys: dict[str, str] = Field(default_factory=dict)

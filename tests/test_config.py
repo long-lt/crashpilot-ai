@@ -80,9 +80,11 @@ def test_editing_primary_file_preserves_other_sources_and_metadata(tmp_path):
 
 def test_concurrent_config_writes_and_invalid_settings(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    from app.config import upsert_project_config, load_all_projects
-    from app.hardening.rules_manager import CustomAuditRule
+
     import pytest
+
+    from app.config import load_all_projects, upsert_project_config
+    from app.hardening.rules_manager import CustomAuditRule
 
     path = str(tmp_path / "projects.yaml")
     def save(i):
@@ -99,7 +101,9 @@ def test_concurrent_config_writes_and_invalid_settings(tmp_path):
 
 def test_inspect_git_repository_detects_checked_out_and_all_branches(tmp_path):
     import subprocess
+
     import pytest
+
     from app.config import inspect_git_repository, upsert_project_config
 
     repo = tmp_path / "repo"
