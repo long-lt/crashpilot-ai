@@ -1,6 +1,6 @@
 """Regression checks for long-lt/crashpilot-ai at 428be19.
 
-Run from the repository root with the project's development dependencies and httpx.
+Run from the repository root with the project's development dependencies.
 Invoke python -m pytest -q /path/to/test_crashpilot_review.py --tb=short.
 All projects, worktrees and task files are temporary. No external service is needed.
 Three tests prefixed test_policy_ document proposed behavior for ambiguous cases.

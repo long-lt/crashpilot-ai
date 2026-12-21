@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3", "ruff>=0.9", "httpx>=0.28"]
+dev = ["pytest>=8.3", "ruff>=0.9", "starlette>=1.10", "httpx2>=2,<3"]
 
 [tool.ruff]
 line-length = 100
