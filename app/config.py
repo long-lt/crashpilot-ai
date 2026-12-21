@@ -328,7 +328,7 @@ def _upsert_project_config(
         exec_cfg = dict(item.get("execution") or {})
         _update_execution_settings(exec_cfg, payload)
         git_info = inspect_git_repository(item.get("repository_path"))
-        if "base_branch" in payload and payload["base_branch"]:
+        if payload.get("base_branch"):
             req_branch = str(payload["base_branch"]).strip()
             if git_info["is_git"] and git_info["branches"] and req_branch not in git_info["branches"]:
                 raise ValueError(

@@ -89,7 +89,7 @@ class SyncScheduler:
                             pass
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=5)
-                        except asyncio.TimeoutError:
+                        except TimeoutError:
                             try:
                                 os.killpg(proc.pid, signal.SIGKILL)
                             except (ProcessLookupError, PermissionError):
@@ -168,6 +168,6 @@ class SyncScheduler:
 
 
 def scheduler_from_env() -> SyncScheduler:
-    """CRASHPILOT_SYNC_INTERVAL_MIN=0 tắt scheduler; mặc định 60 phút."""
+    """CRASHPILOT_SYNC_INTERVAL_MIN=0 chỉ cho phép chạy thủ công; mặc định 60 phút."""
     interval = int(os.environ.get("CRASHPILOT_SYNC_INTERVAL_MIN", "60"))
     return SyncScheduler(interval)

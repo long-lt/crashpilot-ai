@@ -9,7 +9,9 @@ from app.context_collector.base import ContextEvent, EventCategory
 from app.context_collector.queue import EventBufferQueue
 from app.db.task_lifecycle import extract_verification_matrix, infer_specialist, sync_tasks_for_project
 from app.hardening.morning_sampler import _extract_run_digest
-from test_crashpilot_review import cycle, sandbox  # noqa: F401
+from test_crashpilot_review import cycle, sandbox as _sandbox
+
+sandbox = _sandbox
 
 
 @pytest.mark.parametrize("workflow", ["BLOCKED", "IN_PROGRESS", "IN_REVIEW", "DONE", "ON_HOLD"])

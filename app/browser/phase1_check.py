@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 from app.browser.session import FirebaseBrowser
@@ -38,7 +38,7 @@ async def run() -> None:
 
             snapshot_dir = Path("data/snapshots")
             snapshot_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             safe_key = project["key"].replace("/", "_")
             screenshot_path = snapshot_dir / f"{safe_key}-{stamp}.png"
             await page.screenshot(path=str(screenshot_path), full_page=True)

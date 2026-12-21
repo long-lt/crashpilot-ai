@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from hashlib import sha256
 from pathlib import Path
 from typing import Optional
@@ -53,10 +53,8 @@ async def sync_crashlytics(
     settings = Settings()
     all_projects = load_projects(projects_file)
 
-    if project_key:
-        projects = [p for p in all_projects if p["key"] == project_key]
-    else:
-        projects = all_projects
+    scope = {project_key} if project_key else project_keys
+    projects = [p for p in all_projects if scope is None or p["key"] in scope]
 
     if project_keys is not None:
         projects = [p for p in projects if p["key"] in project_keys]
@@ -107,13 +105,12 @@ async def sync_crashlytics(
     browser_projects = grouped["browser"]
     browser = FirebaseBrowser(settings.browser_profile, headless=headless)
     try:
-        page = await browser.start()
-    except Exception as exc:
-        results["errors"].extend({"project": p["key"], "error": str(exc)} for p in browser_projects)
-        return results
-    extractor = CrashlyticsExtractor(page)
-
-    try:
+        try:
+            page = await browser.start()
+        except Exception as exc:
+            results["errors"].extend({"project": p["key"], "error": str(exc)} for p in browser_projects)
+            return results
+        extractor = CrashlyticsExtractor(page)
         for project in browser_projects:
             p_key = project["key"]
             try:
@@ -128,10 +125,10 @@ async def sync_crashlytics(
                         continue
                     seen_urls.add(url)
 
-                    print(f"\n==========================================")
+                    print("\n==========================================")
                     print(f"Syncing Project: {project['name']} [{p_id}] ({p_key} / {platform})")
                     print(f"URL: {url}")
-                    print(f"==========================================")
+                    print("==========================================")
 
                     await page.goto(url, wait_until="domcontentloaded")
                     await page.wait_for_timeout(4000)
@@ -153,7 +150,7 @@ async def sync_crashlytics(
                     app_id, source_scope = _browser_source_scope(list_page_url)
                     snap_dir = Path("data/snapshots")
                     snap_dir.mkdir(parents=True, exist_ok=True)
-                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
                     shot_file = snap_dir / f"sync-{p_key}-{platform}-{stamp}.png"
                     await page.screenshot(path=str(shot_file), full_page=True)
                     print(f"Snapshot saved: {shot_file}")
@@ -253,14 +250,6 @@ def _sync_api(projects: list[dict], fetch_details_limit: int) -> dict:
     from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
     results = {"synced_projects": 0, "total_issues_found": 0, "details_extracted": 0, "errors": []}
-    projects = [
-        project for project in projects
-        if project.get("firebase_project_id") or project.get("firebase_app_ids")
-        or get_project_console_urls(project)
-    ]
-    if not projects:
-        return results
-
     try:
         session = CrashlyticsClient.authorize()
     except DefaultCredentialsError:
@@ -314,14 +303,6 @@ def _sync_api(projects: list[dict], fetch_details_limit: int) -> dict:
 
 def _sync_firebase_cli(projects: list[dict], fetch_details_limit: int) -> dict:
     results = {"synced_projects": 0, "total_issues_found": 0, "details_extracted": 0, "errors": []}
-    projects = [
-        project for project in projects
-        if project.get("firebase_project_id") or project.get("firebase_app_ids")
-        or get_project_console_urls(project)
-    ]
-    if not projects:
-        return results
-
     try:
         client = FirebaseCliClient()
         client.start()
@@ -333,6 +314,8 @@ def _sync_firebase_cli(projects: list[dict], fetch_details_limit: int) -> dict:
         for project in projects:
             project_key = project["key"]
             try:
+                # A timed-out request closes the client. Start a fresh session for the next project.
+                client.start()
                 if not project.get("firebase_project_id"):
                     raise ValueError("Missing firebase_project_id in the project configuration.")
                 app_ids = client.app_ids(project)

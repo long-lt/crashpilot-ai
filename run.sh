@@ -49,6 +49,7 @@ cmd_setup() {
   [[ -d .venv ]] || "$py" -m venv .venv
   "$VENV_PY" -m pip install --upgrade pip -q
   "$VENV_PY" -m pip install -e ".[dev]" -q
+  "$VENV_PY" -m playwright install chromium
   [[ -f .env ]] || cp .env.example .env
   log "Setup xong. Tiếp theo: ./run.sh login"
 }

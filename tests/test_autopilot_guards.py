@@ -186,7 +186,7 @@ def test_ios_requires_matching_live_process(sandbox, launch, alive, expected):
         return subprocess.CompletedProcess(argv, 0, launch if "launch" in argv else "", "")
 
     with (
-        patch.object(rv, "_detect_flutter_device", return_value=("sim", "ios")),
+        patch.object(rv, "_detect_flutter_device", return_value=("sim", "ios", True)),
         patch.object(rv.shutil, "which", side_effect=lambda name: name),
         patch.object(rv.subprocess, "run", side_effect=simulate),
         patch.object(rv.time, "sleep"),

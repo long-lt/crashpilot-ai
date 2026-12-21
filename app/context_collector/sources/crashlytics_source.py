@@ -2,6 +2,7 @@ from pathlib import Path
 from sqlalchemy.orm import selectinload
 from app.context_collector.base import ContextEvent, ContextSource, EventCategory
 from app.db.database import DATABASE_FILE, SessionLocal, init_db
+from app.db.repository import current_issues
 from app.db.models import IssueModel
 
 
@@ -24,7 +25,7 @@ class CrashlyticsContextSource(ContextSource):
         db = SessionLocal()
         events: list[ContextEvent] = []
         try:
-            query = db.query(IssueModel).options(selectinload(IssueModel.details))
+            query = current_issues(db).options(selectinload(IssueModel.details))
             if self.project_keys is not None:
                 query = query.filter(IssueModel.project_key.in_(self.project_keys))
             issues = query.order_by(IssueModel.events_count.desc()).all()

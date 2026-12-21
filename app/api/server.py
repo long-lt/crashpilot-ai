@@ -1,14 +1,17 @@
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+from datetime import datetime, timedelta, UTC
 import json
 from pathlib import Path
 import platform as py_platform
 import subprocess
+import threading
 from typing import Optional
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from ipaddress import ip_address
-from urllib.parse import urlsplit
+import re
+from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 from app.config import project_sources
 from app.config_files import editing_config
@@ -17,6 +20,7 @@ from app.analyzer.source_mapper import build_diagnosis_report
 from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, classify_run_status
 from app.db.database import get_db, init_db
 from app.db.task_lifecycle import effective_task_ui_status, task_dispatch_blocked
+from app.db.repository import current_issues
 from app.db.models import IssueModel, ProjectModel, TaskModel
 
 
@@ -97,6 +101,9 @@ async def sync_run_now(project_key: Optional[str] = None):
     return _queue_cycle(project_key)
 
 
+_active_retry_lock = threading.Lock()
+
+
 def _queue_cycle(project_key=None, cluster_id=None):
     from app.config import load_all_projects
 
@@ -108,14 +115,22 @@ def _queue_cycle(project_key=None, cluster_id=None):
             raise HTTPException(409, "Dự án đang tắt.")
     if not scheduler:
         raise HTTPException(status_code=503, detail="Bộ xử lý đồng bộ chưa sẵn sàng.")
-    queued = scheduler.trigger_now(project_key, cluster_id)
+    queued = not _active_retry_lock.locked() and scheduler.trigger_now(project_key, cluster_id)
     return {"queued": queued, "reason": None if queued else "already_running",
             "project_key": project_key, "cluster_id": cluster_id}
 
 
+def _issue_counts(db: Session) -> dict[str, int]:
+    rows = current_issues(db).with_entities(
+        IssueModel.project_key, func.count(IssueModel.issue_id)
+    ).group_by(IssueModel.project_key)
+    return dict(rows.all())
+
+
 @app.get("/api/projects")
 def list_projects(db: Session = Depends(get_db)):
-    projects = db.query(ProjectModel).options(selectinload(ProjectModel.issues)).all()
+    counts = _issue_counts(db)
+    projects = db.query(ProjectModel).all()
     return [
         {
             "key": p.key,
@@ -126,7 +141,7 @@ def list_projects(db: Session = Depends(get_db)):
             "platform": p.platform,
             "enabled": p.enabled,
             "last_synced_at": p.last_synced_at.isoformat() if p.last_synced_at else None,
-            "issue_count": len(p.issues),
+            "issue_count": counts.get(p.key, 0),
         }
         for p in projects
     ]
@@ -139,7 +154,7 @@ def list_issues(
     db: Session = Depends(get_db),
     platform: Optional[str] = Query(default=None),
 ):
-    query = db.query(IssueModel).options(selectinload(IssueModel.details))
+    query = current_issues(db).options(selectinload(IssueModel.details))
     if project_key:
         query = query.filter(IssueModel.project_key == project_key)
     if issue_type:
@@ -336,7 +351,7 @@ def _update_agent_settings(payload):
             if agent_id in settings.profiles and isinstance(pdata, dict):
                 if "model" in pdata:
                     settings.profiles[agent_id].model = str(pdata.get("model") or "").strip()
-                if "timeout_sec" in pdata and pdata["timeout_sec"]:
+                if pdata.get("timeout_sec"):
                     settings.profiles[agent_id].timeout_sec = max(30, int(pdata["timeout_sec"]))
     if "pipeline_steps" in payload and isinstance(payload["pipeline_steps"], dict):
         new_steps: dict[str, list[PipelineAgentAssignment]] = {}
@@ -435,7 +450,7 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
     from app.config import inspect_git_repository, load_all_projects, resolve_crashlytics_backend
 
     projects = load_all_projects()
-    db_map = {p.key: p for p in db.query(ProjectModel).options(selectinload(ProjectModel.issues)).all()}
+    counts = _issue_counts(db)
     out = []
     for p in projects:
         repo = str(p.get("repository_path") or "")
@@ -443,7 +458,6 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
         repo_exists = git_info["repo_exists"]
         exec_cfg = p.get("execution") or {}
         file_src = next((s for s in (p.get("sources") or []) if s.get("type") == "file"), None)
-        db_proj = db_map.get(p["key"])
         out.append(
             {
                 "key": p["key"],
@@ -468,7 +482,7 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
                 "auto_merge": bool(exec_cfg.get("auto_merge", False)),
                 "base_branch": str(exec_cfg.get("base_branch") or git_info["default_base_branch"] or "main"),
                 "input_file_path": str(file_src.get("path") or "") if file_src else "",
-                "issue_count": len(db_proj.issues) if db_proj else 0,
+                "issue_count": counts.get(p["key"], 0),
             }
         )
     return out
@@ -670,7 +684,7 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
         s = str(value).replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt
     except Exception:
         return None
@@ -748,7 +762,7 @@ def _build_trend_7d(
     tasks: list[TaskModel], runs: list[dict], project_key: Optional[str] = None,
     *, clusters: list[dict] | None = None,
 ) -> list[dict]:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     days = [(now - timedelta(days=i)).date() for i in range(6, -1, -1)]
     created_by_day = {d.isoformat(): 0 for d in days}
     completed_by_day = dict.fromkeys(created_by_day, 0)
@@ -759,8 +773,8 @@ def _build_trend_7d(
         if not dt:
             return None
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).date().isoformat()
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).date().isoformat()
 
     created = {}
     completed = {}
@@ -862,8 +876,8 @@ def get_dashboard_overview_api(
     from app.context_collector import EventBufferQueue
 
     cfg_projects = load_all_projects()
-    db_projects = {p.key: p for p in db.query(ProjectModel).options(selectinload(ProjectModel.issues)).all()}
-    issues = db.query(IssueModel).options(selectinload(IssueModel.details)).order_by(IssueModel.events_count.desc()).all()
+    db_projects = {p.key: p for p in db.query(ProjectModel).all()}
+    issues = current_issues(db).options(selectinload(IssueModel.details)).order_by(IssueModel.events_count.desc()).all()
     queued = EventBufferQueue().load()
     clusters = [c.model_dump(mode="json") for c in queued]
     runs = [r.model_dump(mode="json") for r in ConstrainedFourStepRunner().list_runs()]
@@ -1001,12 +1015,15 @@ def get_dashboard_overview_api(
         )
     activity.sort(key=lambda x: x.get("timestamp") or "", reverse=True)
 
-    # Failed / Blocked tasks (real)
+    # Failed / Blocked tasks (real — chỉ tính các dự án đang bật nếu có cấu hình)
+    enabled_project_keys = {p["key"] for p in cfg_projects if p.get("enabled", True)}
     failed_tasks = []
     for r in latest_run_by_cluster.values():
         r_st = _run_status(r)
         if classify_run_status(r_st) == "failed":
             pkey = r.get("project_key") or ""
+            if enabled_project_keys and pkey and pkey not in enabled_project_keys:
+                continue
             failed_tasks.append(
                 {
                     "run_id": r.get("run_id"),
@@ -1081,7 +1098,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     db_proj = db.query(ProjectModel).filter(ProjectModel.key == project_key).first()
     issues = (
-        db.query(IssueModel).options(selectinload(IssueModel.details))
+        current_issues(db).options(selectinload(IssueModel.details))
         .filter(IssueModel.project_key == project_key)
         .order_by(IssueModel.events_count.desc())
         .all()
@@ -1186,7 +1203,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         or (db_proj.last_synced_at if db_proj else None)
     )
     if last_scan_dt and last_scan_dt.tzinfo is None:
-        last_scan_dt = last_scan_dt.replace(tzinfo=timezone.utc)
+        last_scan_dt = last_scan_dt.replace(tzinfo=UTC)
     interval_min = int(proj_cfg.get("scan_interval_minutes") or 60)
     next_scan_iso: Optional[str] = None
     if bool(proj_cfg.get("enabled", True)):
@@ -1197,12 +1214,12 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     last_orch_candidates = [
         *(
-            [last_disc.created_at.replace(tzinfo=timezone.utc) if last_disc.created_at.tzinfo is None else last_disc.created_at]
+            [last_disc.created_at.replace(tzinfo=UTC) if last_disc.created_at.tzinfo is None else last_disc.created_at]
             if last_disc and last_disc.created_at
             else []
         ),
         *[
-            t.last_orchestrated_at.replace(tzinfo=timezone.utc) if t.last_orchestrated_at.tzinfo is None else t.last_orchestrated_at
+            t.last_orchestrated_at.replace(tzinfo=UTC) if t.last_orchestrated_at.tzinfo is None else t.last_orchestrated_at
             for t in task_models
             if t.last_orchestrated_at
         ],
@@ -1213,7 +1230,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     last_sync = db_proj.last_synced_at if db_proj else None
     if last_sync and last_sync.tzinfo is None:
-        last_sync = last_sync.replace(tzinfo=timezone.utc)
+        last_sync = last_sync.replace(tzinfo=UTC)
     discovery_status = {
         "status": last_disc.status if last_disc else None,
         "last_synced_at": last_sync.isoformat() if last_sync else None,
@@ -1592,11 +1609,11 @@ def update_task_api(task_ref: str, payload: dict = Body(default_factory=dict), d
         }
         task.status = wf_to_internal[wf]
         task.raw_status = wf
-        task.manual_workflow_at = datetime.now(timezone.utc)
+        task.manual_workflow_at = datetime.now(UTC)
     elif "status" in payload and payload["status"] in ("ready", "skipped"):
         task.status = payload["status"]
         task.raw_status = payload["status"].upper()
-        task.manual_workflow_at = datetime.now(timezone.utc)
+        task.manual_workflow_at = datetime.now(UTC)
     db.commit()
     db.refresh(task)
     return {"saved": True, "task": serialize_task(task)}
@@ -1678,33 +1695,15 @@ async def retry_task_from_step_api(
             db.commit()
         return {**res, "resumed": False, "from_step": 1, "run_id": req_run_id}
 
-    from app.constrained_runner.models import RuntimeVerifierConfig
-
-    exec_cfg = proj.get("execution") or {}
-    rv_raw = exec_cfg.get("runtime_verifier")
-    runtime_verifier = RuntimeVerifierConfig.model_validate(rv_raw) if isinstance(rv_raw, dict) else None
-    constraint = ConstraintConfig(
-        repository_path=repo_path,
-        base_branch=str(exec_cfg.get("base_branch") or "main"),
-        dry_run=bool(exec_cfg.get("dry_run", True)),
-        **{key: exec_cfg[key] for key in ("protected_branches", "forbidden_path_patterns") if key in exec_cfg},
-        mechanical_checks=exec_cfg.get("mechanical_checks") or [],
-        verify_commands=exec_cfg.get("verify_commands") or [],
-        runtime_verifier=runtime_verifier,
-        executor_command=exec_cfg.get("executor_command"),
-        verifier_command=exec_cfg.get("verifier_command"),
-        max_retries=int(exec_cfg.get("max_retries", 1)),
-        auto_create_pr=bool(exec_cfg.get("auto_create_pr", False)),
-        auto_merge=bool(exec_cfg.get("auto_merge", False)),
-    )
+    constraint = ConstraintConfig.from_project_config(proj, repository_path=repo_path)
 
     if previous.repository_path != repo_path or previous.dry_run != constraint.dry_run:
         raise HTTPException(409, "Đường dẫn dự án hoặc chế độ chạy đã đổi. Hãy chạy lại từ Bước 1.")
-    task.status = "verifying" if from_step == 4 else "running"
-    task.raw_status = "IN_REVIEW" if from_step == 4 else "IN_PROGRESS"
-    db.commit()
-
-    tid = task.task_id
+    if (scheduler and scheduler.running) or not _active_retry_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Đang có tác vụ khác chạy, chỉ chạy duy nhất 1 tác vụ tại một thời điểm.",
+        )
 
     def _bg_resume():
         try:
@@ -1718,8 +1717,20 @@ async def retry_task_from_step_api(
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Resume failed for %s at step %s", tid, from_step)
+        finally:
+            _active_retry_lock.release()
 
-    threading.Thread(target=_bg_resume, daemon=True, name=f"resume-{tid}").start()
+    try:
+        task.status = "verifying" if from_step == 4 else "running"
+        task.raw_status = "IN_REVIEW" if from_step == 4 else "IN_PROGRESS"
+        task.manual_workflow_at = None
+        db.commit()
+
+        tid = task.task_id
+        threading.Thread(target=_bg_resume, daemon=True, name=f"resume-{tid}").start()
+    except Exception:
+        _active_retry_lock.release()
+        raise
     return {
         "queued": True,
         "resumed": True,
@@ -1810,6 +1821,24 @@ def get_run_diff_and_brief_api(run_id: str):
     brief_path = art_dir / "brief.md"
     brief_md = brief_path.read_text(encoding="utf-8", errors="replace")[:60_000] if brief_path.is_file() else ""
     return {**diff_info, "brief_markdown": brief_md}
+
+
+@app.get("/api/runs/{run_id}/live-log")
+def get_run_live_log_api(run_id: str, tail_chars: int = Query(default=40000, ge=1000, le=200000)):
+    runs_root = Path("data/runs").resolve()
+    art_dir = (runs_root / run_id).resolve()
+    if not art_dir.is_relative_to(runs_root) or not art_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy Run '{run_id}'")
+    log_file = art_dir / "live.log"
+    if not log_file.is_file():
+        return {"run_id": run_id, "exists": False, "log_text": "", "bytes": 0}
+    raw = log_file.read_text(encoding="utf-8", errors="replace")
+    return {
+        "run_id": run_id,
+        "exists": True,
+        "log_text": raw[-tail_chars:],
+        "bytes": log_file.stat().st_size,
+    }
 
 
 @app.get("/api/projects/{project_key}/verifications")

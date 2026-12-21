@@ -1293,6 +1293,7 @@
     .subtabs {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 4px;
       border-top: 1px solid var(--border);
       margin: 0 -20px;
@@ -1306,7 +1307,7 @@
       color: var(--ink-sec);
       font-size: 13px;
       font-weight: 600;
-      padding: 12px 14px;
+      padding: 10px 12px;
       border-bottom: 2px solid transparent;
       cursor: pointer;
       white-space: nowrap;
@@ -1521,6 +1522,7 @@
 
     .agent-table-wrap {
       overflow-x: auto;
+      max-width: 100%;
       border: 1px solid var(--border);
       border-radius: 10px;
       background: var(--surface);
@@ -1529,7 +1531,6 @@
     .agent-scan-table {
       width: 100%;
       border-collapse: collapse;
-      min-width: 780px;
     }
 
     .agent-scan-table th {
@@ -1537,17 +1538,18 @@
       font-weight: 600;
       color: var(--ink-muted);
       background: #f8fafc;
-      padding: 10px 14px;
+      padding: 10px 10px;
       text-align: left;
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
 
     .agent-scan-table td {
-      padding: 11px 14px;
+      padding: 10px 10px;
       border-bottom: 1px solid #f1f5f9;
       vertical-align: middle;
       font-size: 13px;
+      word-break: break-word;
     }
 
     .agent-scan-table tr:last-child td { border-bottom: 0; }
@@ -3204,7 +3206,7 @@
       if (aWrap) aWrap.style.display = isFlutter ? "flex" : "none";
     }
 
-    function renderGitBranchStatusHTML(info, selectedBranch) {
+    function renderGitBranchStatusHTML(info, selectedBranch, opts = {}) {
       const vi = state.lang === "vi";
       if (!info || !info.repo_exists) {
         return `<span class="badge badge-warn">${esc(vi ? "Thư mục repo chưa tồn tại" : "Repository folder not found")}</span>`;
@@ -3219,13 +3221,29 @@
       const listText = vi
         ? `Các nhánh hiện có (${list.length}): ${list.join(", ") || "—"}`
         : `Available branches (${list.length}): ${list.join(", ") || "—"}`;
-      const flowText = vi
-        ? `Tách nhánh riêng crashpilot/* từ '${target}' → tạo PR merge vào '${target}'`
-        : `Forks crashpilot/* from '${target}' → opens PR into '${target}'`;
+      const dryRun = Boolean(opts.dryRun);
+      const autoCreatePr = opts.autoCreatePr !== undefined ? Boolean(opts.autoCreatePr) : true;
+      let flowText;
+      let flowBadgeCls = "badge-ok";
+      if (dryRun) {
+        flowBadgeCls = "badge-neutral";
+        flowText = vi
+          ? `Dry-run: chỉ chạy thử trên bản sao tạm từ '${target}' (không sửa nhánh / không commit)`
+          : `Dry-run: tests on temporary copy of '${target}' (no branch changes / no commit)`;
+      } else if (!autoCreatePr) {
+        flowBadgeCls = "badge-info";
+        flowText = vi
+          ? `Chỉ tách nhánh local crashpilot/* từ '${target}' (không commit / không tạo PR)`
+          : `Local branch only: forks crashpilot/* from '${target}' (no commit / no PR)`;
+      } else {
+        flowText = vi
+          ? `Tách nhánh riêng crashpilot/* từ '${target}' → commit & tạo PR merge vào '${target}'`
+          : `Forks crashpilot/* from '${target}' → commits & opens PR into '${target}'`;
+      }
       return `
         <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px;">
           <span class="badge badge-info">${esc(curText)}</span>
-          <span class="badge badge-ok">${esc(flowText)}</span>
+          <span class="badge ${flowBadgeCls}">${esc(flowText)}</span>
           <span class="mono" style="color:var(--ink-sec);">${esc(listText)}</span>
         </div>
       `;
@@ -3630,6 +3648,22 @@
       if (state.view === "projects") renderProjectsView();
     }
 
+    async function ensureRunLiveLogLoaded(runId, force = false) {
+      if (!runId) return;
+      if (!state.runLiveLogCache) state.runLiveLogCache = new Map();
+      const existing = state.runLiveLogCache.get(runId);
+      if (!force && existing && (existing.loading || Date.now() - (existing.fetchedAt || 0) < 2500)) return;
+      if (existing?.loading) return;
+      state.runLiveLogCache.set(runId, { ...(existing || {}), loading: true });
+      try {
+        const data = await api(`/api/runs/${encodeURIComponent(runId)}/live-log`);
+        state.runLiveLogCache.set(runId, { ...data, loading: false, fetchedAt: Date.now() });
+      } catch (err) {
+        state.runLiveLogCache.set(runId, { ...(existing || {}), loading: false, error: err.message, fetchedAt: Date.now() });
+      }
+      if (state.view === "projects") renderProjectsView();
+    }
+
     function taskPlatforms(task) {
       if (Array.isArray(task.platforms) && task.platforms.length) {
         return task.platforms.map((p) => String(p).toLowerCase());
@@ -3696,9 +3730,13 @@
       if (["CANCELLED", "ON_HOLD", "REOPENED"].includes(wf)) return wf;
       const steps = task?.latest_run?.steps || [];
       const findS = (n) => steps.findLast((s) => Number(s.step_number ?? s.step) === n);
-      const s1 = findS(1), s2 = findS(2), s3 = findS(3);
+      const s1 = findS(1), s2 = findS(2), s3 = findS(3), s4 = findS(4);
       if (s3) {
-        if (s3.status === "passed") return "DONE";
+        if (s3.status === "passed") {
+          if (wf === "BLOCKED" || (s4 && (s4.status === "failed" || s4.status === "blocked"))) return "BLOCKED";
+          if (wf === "IN_REVIEW") return "IN_REVIEW";
+          return "DONE";
+        }
         if (s3.status === "running") return "IN_PROGRESS";
         if (s3.status === "failed" || s3.status === "blocked") return "BLOCKED";
       }
@@ -4226,6 +4264,19 @@
       return verificationsPanel(pd, view);
     }
 
+    function repositoryRuleRows(rules, projectKey) {
+      const scopes = [["", rules], ...Object.entries(rules.project_rules || {})
+        .filter(([key]) => projectKey === undefined || key === projectKey)];
+      return scopes.flatMap(([key, scope]) => [
+        ...(scope.forbidden_path_patterns || []).map(pattern => ({
+          kind: "forbidden_path", label: pattern, target: pattern, projectKey: key,
+        })),
+        ...(scope.extra_mechanical_checks || []).map((command, index) => ({
+          kind: "extra_check", label: command.join(" "), target: index, projectKey: key,
+        })),
+      ]);
+    }
+
     function hardeningPanel(pd) {
       const vi = state.lang === "vi";
       const h = pd.hardening || {};
@@ -4309,7 +4360,7 @@
                   <div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
                     <select class="select" data-prop-scope="${esc(p.proposal_id)}" style="height:30px;font-size:12px;width:130px;">
                       <option value="global">Global (YAML)</option>
-                      <option value="project">Project (${esc(pd.project.key)})</option>
+                      ${p.project_key ? `<option value="project" selected>Project (${esc(p.project_key)})</option>` : ""}
                     </select>
                     <div style="display:flex;gap:6px;">
                       <button type="button" class="btn btn-sm btn-primary" data-decide-proposal="${esc(p.proposal_id)}" data-decision="approve">✓ Approve</button>
@@ -4569,13 +4620,34 @@
 
       let tabBodyHtml = "";
       if (taskTab === "overview" || taskTab === "verification" || taskTab === "delivery") {
+        const isLiveRunning = ["running", "verifying"].includes(String(task?.status || "").toLowerCase());
+        if (run?.run_id) {
+          queueMicrotask(() => ensureRunLiveLogLoaded(run.run_id, false));
+          if (isLiveRunning) {
+            clearTimeout(window.__liveLogTimer);
+            window.__liveLogTimer = setTimeout(() => ensureRunLiveLogLoaded(run.run_id, true), 3000);
+          }
+        }
+        const liveLog = run?.run_id && state.runLiveLogCache ? state.runLiveLogCache.get(run.run_id) : null;
         tabBodyHtml = `
           <div class="task-content">
             ${stage3PipelineHtml}
-            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <button type="button" class="btn btn-sm" data-task-tab="execution">${esc(tr("Xem Execution & Brief →", "View Execution & Brief →"))}</button>
-              <button type="button" class="btn btn-sm" data-goto-subtab="verification" data-goto-task="${esc(task.id)}">${esc(tr("Sang Bước 4 (Verification & PR Gate) →", "Go to Step 4 (Verification & PR Gate) →"))}</button>
-              ${url ? `<a class="btn btn-sm" href="${esc(url)}" target="_blank" rel="noopener">${tr("Mở PR","Open PR")} ↗</a>` : ""}
+            ${url ? `<div style="margin-top:10px;"><a class="btn btn-sm" href="${esc(url)}" target="_blank" rel="noopener">${tr("Mở PR","Open PR")} ↗</a></div>` : ""}
+            <div style="margin-top:14px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+                <strong>${tr("Nhật ký AI Agent & Lệnh chạy trực tiếp (live.log)", "Live AI Agent & Command Stream (live.log)")}</strong>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  ${isLiveRunning ? `<span class="badge badge-warning">${tr("Tự cập nhật mỗi 3s", "Auto-refreshing 3s")}</span>` : ""}
+                  ${run?.run_id ? `<button class="btn btn-sm" onclick="ensureRunLiveLogLoaded('${esc(run.run_id)}', true)">${tr("Tải lại log", "Refresh log")}</button>` : ""}
+                </div>
+              </div>
+              <pre class="mono" style="margin:0;padding:12px;background:#0f172a;color:#e2e8f0;border-radius:8px;font-size:12px;line-height:1.45;max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(
+                liveLog?.log_text
+                  ? liveLog.log_text
+                  : liveLog?.loading
+                    ? tr("Đang tải nhật ký trực tiếp...", "Loading live log...")
+                    : tr("Chưa có dữ liệu live.log cho lượt chạy này (agent đang khởi tạo hoặc chạy từ bản cũ).", "No live.log recorded yet for this run.")
+              )}</pre>
             </div>
           </div>
         `;
@@ -4906,6 +4978,17 @@
       } else if (state.projectSubtab === "tasks" || state.projectSubtab === "pipeline" || state.projectSubtab === "cycles" || state.projectSubtab === "activity") {
         const allTasks = pd.recent_tasks || [];
         const filteredTasks = filterTasksByView(allTasks, view);
+        const activeRunningTask = filteredTasks.find((task) => ["running", "verifying"].includes(String(task.status || "").toLowerCase()));
+        const curSelectedTask = allTasks.find((task) => task.id === view.taskId) || null;
+        if (
+          activeRunningTask &&
+          (!curSelectedTask || !["running", "verifying"].includes(String(curSelectedTask.status || "").toLowerCase())) &&
+          view.__autoFollowedTaskId !== activeRunningTask.id
+        ) {
+          view.taskId = activeRunningTask.id;
+          view.runId = activeRunningTask.latest_run_id || null;
+          view.__autoFollowedTaskId = activeRunningTask.id;
+        }
         if (!view.taskId || !filteredTasks.some((task) => task.id === view.taskId)) {
           view.taskId = filteredTasks[0]?.id || null;
           if (!view.taskId) view.detail = false;
@@ -5265,7 +5348,7 @@
                   <button type="button" class="btn" id="ep-detect-branch-btn">${esc(t("btn_detect_branches"))}</button>
                 </div>
                 <div id="ep-git-branch-status" style="font-size:12px;color:var(--ink-muted);margin-top:4px;">
-                  ${renderGitBranchStatusHTML({ repo_exists: p.repo_exists, is_git: p.is_git, current_branch: p.current_branch, branches: p.git_branches, default_base_branch: p.base_branch }, p.base_branch)}
+                  ${renderGitBranchStatusHTML({ repo_exists: p.repo_exists, is_git: p.is_git, current_branch: p.current_branch, branches: p.git_branches, default_base_branch: p.base_branch }, p.base_branch, { autoCreatePr: p.auto_create_pr, dryRun: p.dry_run })}
                 </div>
               </div>
               <div class="field field-full">
@@ -5280,7 +5363,7 @@
                 <label class="check-label"><input type="checkbox" id="ep-autorun" ${p.auto_run !== false ? "checked" : ""} /> <span>${esc(state.lang === "vi" ? "Tự động chạy Task (Autopilot)" : "Auto-run Tasks")}</span></label>
                 <label class="check-label"><input type="checkbox" id="ep-dryrun" ${p.dry_run ? "checked" : ""} /> <span>${esc(t("lbl_dryrun"))}</span></label>
                 <label class="check-label"><input type="checkbox" id="ep-autopr" ${p.auto_create_pr ? "checked" : ""} /> <span>${esc(t("lbl_autopr"))}</span></label>
-                <label class="check-label"><input type="checkbox" id="ep-automerge" ${p.auto_merge ? "checked" : ""} /> <span>${esc(t("lbl_automerge"))}</span></label>
+                <label class="check-label" style="${p.auto_create_pr || p.auto_merge ? "" : "opacity:0.55;"}"><input type="checkbox" id="ep-automerge" ${p.auto_merge ? "checked" : ""} ${!p.auto_create_pr && !p.auto_merge ? "disabled" : ""} /> <span>${esc(t("lbl_automerge"))}</span></label>
               </div>
               <div class="field">
                 <label class="check-label" style="margin-top:4px;"><input type="checkbox" id="ep-rv-enabled" ${p.runtime_verifier?.enabled ? "checked" : ""} /> <span>${esc(state.lang === "vi" ? "Bật Runtime Verifier (GĐ 4B)" : "Enable Runtime Verifier (4B)")}</span></label>
@@ -5312,15 +5395,30 @@
         document.getElementById("ep-detect-branch-btn").addEventListener("click", () => {
           inspectAndPopulateBranches("ep-repo", "ep-base-branch", "ep-git-branch-status");
         });
-        document.getElementById("ep-base-branch").addEventListener("change", (e) => {
+        const syncEpGitFlowUI = () => {
+          const autoPrEl = document.getElementById("ep-autopr");
+          const autoMergeEl = document.getElementById("ep-automerge");
+          const dryRunEl = document.getElementById("ep-dryrun");
+          const branchEl = document.getElementById("ep-base-branch");
           const stEl = document.getElementById("ep-git-branch-status");
+          const autoCreatePr = Boolean(autoPrEl?.checked);
+          const dryRun = Boolean(dryRunEl?.checked);
+          if (autoMergeEl) {
+            autoMergeEl.disabled = !autoCreatePr;
+            if (!autoCreatePr) autoMergeEl.checked = false;
+            if (autoMergeEl.parentElement) autoMergeEl.parentElement.style.opacity = autoCreatePr ? "1" : "0.55";
+          }
           if (stEl && p.is_git) {
             stEl.innerHTML = renderGitBranchStatusHTML(
-              { repo_exists: p.repo_exists, is_git: p.is_git, current_branch: p.current_branch, branches: p.git_branches, default_base_branch: e.target.value },
-              e.target.value
+              { repo_exists: p.repo_exists, is_git: p.is_git, current_branch: p.current_branch, branches: p.git_branches, default_base_branch: branchEl?.value || p.base_branch },
+              branchEl?.value || p.base_branch,
+              { autoCreatePr, dryRun }
             );
           }
-        });
+        };
+        document.getElementById("ep-base-branch").addEventListener("change", syncEpGitFlowUI);
+        document.getElementById("ep-autopr").addEventListener("change", syncEpGitFlowUI);
+        document.getElementById("ep-dryrun").addEventListener("change", syncEpGitFlowUI);
         document.getElementById("ep-pick-input-btn").addEventListener("click", (e) => {
           pickLocalPath("ep-input", "file", e.currentTarget);
         });
@@ -5404,7 +5502,7 @@
       });
       body.querySelectorAll("[data-open-run], [data-inspect-run]").forEach(button => button.onclick = () => {
         view.runId = button.dataset.openRun || button.dataset.inspectRun;
-        state.projectSubtab = "verifications";
+        state.projectSubtab = "tasks";
         renderProjectsView();
         body.querySelector(".task-heading h3")?.focus();
       });
@@ -6336,7 +6434,7 @@
                           <td class="mono">${esc(r.id)}</td>
                           <td class="mono" style="font-size:12px;overflow-wrap:anywhere;">${esc(r.pattern)}</td>
                           <td>${esc(r.message || "—")}</td>
-                          <td style="text-align:right;"><button type="button" class="icon-action-btn danger" data-del-rule="diff_rule" data-del-target="${esc(r.id)}" title="Xóa">✕</button></td>
+                          <td style="text-align:right;"><button type="button" class="icon-action-btn danger" data-del-rule="diff_rule" data-del-target="${esc(r.id)}" data-project-key="${esc(r.project_key || "")}" title="Xóa">✕</button></td>
                         </tr>
                       `).join("")}
                       ${auditRules.map((r) => `
@@ -6345,7 +6443,7 @@
                           <td class="mono">${esc(r.id)}</td>
                           <td class="mono" style="font-size:12px;overflow-wrap:anywhere;">${esc(r.pattern)}</td>
                           <td>${esc(r.severity || "medium")}${r.description ? " · " + esc(r.description) : ""}</td>
-                          <td style="text-align:right;"><button type="button" class="icon-action-btn danger" data-del-rule="audit_rule" data-del-target="${esc(r.id)}" title="Xóa">✕</button></td>
+                          <td style="text-align:right;"><button type="button" class="icon-action-btn danger" data-del-rule="audit_rule" data-del-target="${esc(r.id)}" data-project-key="${esc(r.project_key || "")}" title="Xóa">✕</button></td>
                         </tr>
                       `).join("")}
                       ${(!diffRules.length && !auditRules.length) ? `<tr><td colspan="5"><div class="empty-state">Chưa có luật tùy chỉnh.</div></td></tr>` : ""}
@@ -6359,20 +6457,20 @@
               <div class="card">
                 <div class="card-header"><h3 class="card-title">${esc(vi ? `Đường dẫn File cấm sửa (${pathRules.length})` : `Forbidden Paths (${pathRules.length})`)}</h3></div>
                 <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                  ${pathRules.map((p) => `
+                  ${pathRules.map((r) => `
                     <span class="badge badge-neutral mono" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;">
-                      ${esc(p)}
-                      <button type="button" style="border:0;background:transparent;cursor:pointer;color:var(--danger);font-weight:700;padding:0;" data-del-rule="forbidden_path" data-del-target="${esc(p)}" title="Bỏ khóa">×</button>
+                      ${esc(r.label)}${r.projectKey ? ` · ${esc(r.projectKey)}` : ""}
+                      <button type="button" style="border:0;background:transparent;cursor:pointer;color:var(--danger);font-weight:700;padding:0;" data-del-rule="forbidden_path" data-del-target="${esc(r.label)}" data-project-key="${esc(r.projectKey)}" title="Bỏ khóa">×</button>
                     </span>
                   `).join("")}
                 </div>
                 ${extraChecks.length ? `
                   <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
                     <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">${esc(vi ? `Lệnh kiểm tra cơ học bổ sung (${extraChecks.length})` : "Extra Mechanical Checks")}</div>
-                    ${extraChecks.map((cmd, idx) => `
+                    ${extraChecks.map((r) => `
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;background:var(--surface-muted);border-radius:6px;margin-bottom:4px;">
-                        <code class="mono" style="font-size:11.5px;overflow-wrap:anywhere;">${esc(Array.isArray(cmd) ? cmd.join(" ") : String(cmd))}</code>
-                        <button type="button" class="icon-action-btn danger" data-del-rule="extra_check" data-del-target="${idx}" title="Xóa">✕</button>
+                        <code class="mono" style="font-size:11.5px;overflow-wrap:anywhere;">${esc(r.label)}${r.projectKey ? ` · ${esc(r.projectKey)}` : ""}</code>
+                        <button type="button" class="icon-action-btn danger" data-del-rule="extra_check" data-del-target="${r.target}" data-project-key="${esc(r.projectKey)}" title="Xóa">✕</button>
                       </div>
                     `).join("")}
                   </div>
@@ -6517,7 +6615,7 @@
             try {
               await api("/api/hardening/rules/delete", {
                 method: "POST",
-                body: JSON.stringify({ kind: btn.dataset.delRule, target: btn.dataset.delTarget }),
+                body: JSON.stringify({ kind: btn.dataset.delRule, target: btn.dataset.delTarget, project_key: btn.dataset.projectKey }),
               });
               showToast(vi ? "Đã xóa luật khỏi môi trường." : "Rule removed.");
               await reloadHardeningData();

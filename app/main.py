@@ -42,13 +42,12 @@ def show_issue(issue_id: str, project_key: str | None = None):
     init_db()
     db = SessionLocal()
     try:
-        from app.db.models import IssueModel
         issue = _cli_issue(db, issue_id, project_key)
         if not issue:
             print(f"\nIssue with ID '{issue_id}' not found in database.\n")
             return
 
-        print(f"\n================ ISSUE DETAILS ================")
+        print("\n================ ISSUE DETAILS ================")
         print(f"ID:          {issue.issue_id}")
         print(f"Project:     {issue.project_key} ({issue.firebase_project_id})")
         print(f"Type:        {issue.issue_type.upper()}")
@@ -60,17 +59,17 @@ def show_issue(issue_id: str, project_key: str | None = None):
 
         if issue.details:
             detail = issue.details[-1]  # Latest detail
-            print(f"\n--- Latest Event Crash Metadata ---")
+            print("\n--- Latest Event Crash Metadata ---")
             print(f"App Version:  {detail.app_version or 'N/A'}")
             print(f"OS Version:   {detail.os_version or 'N/A'}")
             print(f"Device:       {detail.device_model or 'N/A'}")
             if detail.blame_file:
                 print(f"Blame Code:   {detail.blame_file}:{detail.blame_line or 0}")
-            print(f"\n--- Stack Trace ---")
+            print("\n--- Stack Trace ---")
             print(detail.stack_trace_raw or "No raw stack trace captured.")
         else:
             print("\nNo detailed event captured yet.")
-        print(f"===============================================\n")
+        print("===============================================\n")
     finally:
         db.close()
 
@@ -135,7 +134,7 @@ async def check_session() -> int:
 
 def diagnose_issue_cli(issue_id: str, project_key: str | None = None):
     from app.analyzer.source_mapper import build_diagnosis_report
-    from app.db.models import IssueModel, ProjectModel
+    from app.db.models import ProjectModel
 
     init_db()
     db = SessionLocal()
@@ -280,26 +279,43 @@ def execute_cluster_cli(cluster_id: str, repo_path: str | None = None, apply_cha
         sys.exit(1)
 
     from app.db.models import TaskModel
-    from app.db.task_lifecycle import task_dispatch_blocked
+    from app.db.task_lifecycle import derive_task_status_from_run, task_dispatch_blocked
+    from app.db.database import SessionLocal, init_db
 
     init_db()
     with SessionLocal() as db:
         task = db.query(TaskModel).filter_by(project_key=cluster.project_key, cluster_id=cluster.cluster_id).first()
         if task_dispatch_blocked(task):
             raise SystemExit("Hãy mở lại tác vụ trước khi chạy.")
-    resolved_repo = repo_path
-    if not resolved_repo:
-        for p in load_projects():
-            if p["key"] == cluster.project_key:
-                resolved_repo = p.get("repository_path", "")
-                break
+        task_id = task.task_id if task else None
+        prior_run = task.latest_run_id if task else None
+        decision_at = task.manual_workflow_at if task else None
 
-    config = ConstraintConfig(
-        repository_path=resolved_repo or "",
-        dry_run=not apply_changes,
+    matched_project = next((p for p in load_projects() if p["key"] == cluster.project_key), None)
+    config = ConstraintConfig.from_project_config(
+        matched_project,
+        repository_path=repo_path if repo_path is not None else (matched_project.get("repository_path", "") if matched_project else ""),
     )
+    config.dry_run = not apply_changes
     runner = ConstrainedFourStepRunner()
-    report = runner.run(cluster, config)
+
+    def publish_progress(current):
+        status, raw = derive_task_status_from_run(current.model_dump(mode="json"))
+        with SessionLocal() as db:
+            # An older concurrent run may finish after a newer one takes ownership.
+            db.query(TaskModel).filter(
+                TaskModel.task_id == task_id,
+                (TaskModel.manual_workflow_at == decision_at) | TaskModel.manual_workflow_at.is_(None),
+                (TaskModel.latest_run_id == prior_run) | (TaskModel.latest_run_id == current.run_id),
+            ).update({TaskModel.latest_run_id: current.run_id, TaskModel.status: status,
+                      TaskModel.raw_status: raw, TaskModel.manual_workflow_at: None}, synchronize_session=False)
+            db.commit()
+
+    if task_id:
+        runner.on_report = publish_progress
+        report = runner.run(cluster, config, task_id=task_id)
+    else:
+        report = runner.run(cluster, config)
 
     print(f"\n=== Quy trình 4 bước (Inner Loop) — {report.run_id} ===")
     print(f"Cluster: {report.cluster_id} | Track: {report.track.value} | Status: {report.overall_status}")
@@ -516,29 +532,10 @@ def main():
             if cluster is None:
                 raise SystemExit("Không đủ ngữ cảnh để chạy lại. Hãy quét lại tác vụ.")
 
-            from app.constrained_runner.models import RuntimeVerifierConfig
-
             project_cfg = next((p for p in load_all_projects() if p.get("key") == task.project_key), {})
             if not project_cfg.get("enabled", False):
                 raise SystemExit("Dự án đang tắt.")
-            exec_cfg = project_cfg.get("execution", {})
-            repo_path = project_cfg.get("repository_path")
-            rv_raw = exec_cfg.get("runtime_verifier")
-            runtime_verifier = RuntimeVerifierConfig.model_validate(rv_raw) if isinstance(rv_raw, dict) else None
-            cfg = ConstraintConfig(
-                repository_path=repo_path or "",
-                base_branch=str(exec_cfg.get("base_branch", "main")),
-                dry_run=bool(exec_cfg.get("dry_run", True)),
-                **{key: exec_cfg[key] for key in ("protected_branches", "forbidden_path_patterns") if key in exec_cfg},
-                mechanical_checks=exec_cfg.get("mechanical_checks") or [],
-                verify_commands=exec_cfg.get("verify_commands") or [],
-                runtime_verifier=runtime_verifier,
-                executor_command=exec_cfg.get("executor_command"),
-                verifier_command=exec_cfg.get("verifier_command"),
-                max_retries=int(exec_cfg.get("max_retries", 1)),
-                auto_create_pr=bool(exec_cfg.get("auto_create_pr", False)),
-                auto_merge=bool(exec_cfg.get("auto_merge", False)),
-            )
+            cfg = ConstraintConfig.from_project_config(project_cfg)
             runner = ConstrainedFourStepRunner()
             print(f"[*] Bắt đầu retry cho {task.task_id} từ Bước {args.from_step}/4 (run: {task.latest_run_id})...")
             report = runner.resume_from_step(

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 from pydantic import BaseModel, Field
 
+from app.constrained_runner.flutter_checks import acceptance_results
 from app.constrained_runner.isolation import run_agent
 from app.constrained_runner.agents import (
     AgentSettings,
@@ -62,6 +63,7 @@ def run_independent_verification(
     timeout_sec: int = 180,
     isolate: bool = False,
     project_key: Optional[str] = None,
+    flutter_acceptance: Optional[list[str]] = None,
 ) -> VerificationResult:
     """Giai đoạn 4: Kiểm định độc lập diff (chống lộ secret/conflict) & chạy test hồi quy."""
     rules = (env_rules or load_environment_rules()).for_project(project_key)
@@ -75,6 +77,18 @@ def run_independent_verification(
             continue
 
     cmds = verify_commands or detect_independent_verify_checks(repo_root)
+    acceptance_cmd = None
+    if flutter_acceptance:
+        cmds = list(cmds)
+        default = detect_independent_verify_checks(repo_root)
+        base_cmd = default[0] if default else ["flutter", "test", "--no-pub"]
+        acceptance_cmd = [*base_cmd, "--machine"]
+        existing = next((i for i, cmd in enumerate(cmds) if cmd[-len(base_cmd):] == base_cmd), None)
+        if existing is not None:
+            acceptance_cmd = [*cmds[existing], "--machine"]
+            cmds[existing] = acceptance_cmd
+        else:
+            cmds.append(acceptance_cmd)
     checks_log: list[dict[str, Any]] = []
     all_ok = len(diff_violations) == 0
     if not all_ok:
@@ -95,6 +109,19 @@ def run_independent_verification(
                     "output_tail": (res.stdout + "\n" + res.stderr).strip()[-2500:],
                 }
             )
+            if cmd == acceptance_cmd:
+                diagnostics = {}
+                evidence = acceptance_results(res.stdout, flutter_acceptance, diagnostics)
+                missing = [f"{name} ({status})" for name, status in evidence.items() if status != "passed"]
+                checks_log[-1]["acceptance"] = evidence
+                if missing:
+                    passed = False
+                    checks_log[-1]["passed"] = False
+                    checks_log[-1]["acceptance_errors"] = diagnostics
+                    detail = "\n".join(f"{name}: {msg}" for name, msg in diagnostics.items()
+                                       if evidence[name] != "passed")
+                    checks_log[-1]["output_tail"] = ("Nghiệm thu chưa đạt: " + ", ".join(missing) +
+                                                    "\n" + detail + "\n" + checks_log[-1]["output_tail"])
             if not passed:
                 all_ok = False
                 break
@@ -140,7 +167,14 @@ def run_verifier_agent(
         )
 
     patch = brief_path.with_name("verified.patch")
-    patch.write_bytes(diff_text.encode("utf-8", errors="surrogateescape"))
+    # Loại bỏ nội dung base85 của GIT binary patch khi đưa cho Verifier Agent đọc để tránh tràn kích thước file
+    import re as _re
+    review_text = _re.sub(
+        r"GIT binary patch\n(?:.*\n)*?(?=\ndiff --git |\Z)",
+        "GIT binary patch (nội dung nhị phân đã được rút gọn để kiểm định)\n",
+        diff_text,
+    )
+    patch.write_bytes(review_text.encode("utf-8", errors="surrogateescape"))
 
     last_outcome: Optional[VerifierAgentOutcome] = None
     for cand, cmd, agent_label, run_timeout in exec_list:
@@ -159,6 +193,7 @@ def run_verifier_agent(
                 timeout=run_timeout,
                 credential_names=profile.credential_env if profile else (),
                 proxy_port=profile.loopback_proxy_port if profile else None,
+                log_path=brief_path.with_name("live.log"),
             )
             combined = (res.stdout + "\n" + res.stderr).strip()
             passed = parse_verifier_verdict(res.stdout, res.returncode)

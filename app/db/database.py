@@ -30,12 +30,11 @@ def get_db():
 
 def init_db():
     import app.db.models  # noqa: F401
-    Base.metadata.create_all(bind=engine)
-    # create_all skips indexes on tables already present in pre-upgrade databases.
     with engine.begin() as conn:
         # Add provenance without rewriting existing issue IDs, detail links or task history.
         # Acquire the SQLite write lock before inspecting columns (serve/sync can start together).
         conn.exec_driver_sql("BEGIN IMMEDIATE")
+        Base.metadata.create_all(bind=conn)
         columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(issues)")}
         for name, storage in (("firebase_app_id", "VARCHAR(150)"),
                               ("source_scope", "VARCHAR(255)"),
@@ -45,7 +44,16 @@ def init_db():
         task_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(tasks)")}
         if "manual_workflow_at" not in task_columns:
             conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN manual_workflow_at DATETIME")
+            if "status_manual" in task_columns:
+                # Import the old flag once. Later runs may clear the manual decision.
+                conn.exec_driver_sql(
+                    "UPDATE tasks SET manual_workflow_at = COALESCE(updated_at, CURRENT_TIMESTAMP) "
+                    "WHERE status_manual = 1"
+                )
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_issues_project ON issues(project_key)")
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_issues_provider ON issues(project_key, provider_issue_id)"
+        )
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_details_issue ON crash_details(issue_id, project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_project ON tasks(project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_cluster ON tasks(cluster_id)")

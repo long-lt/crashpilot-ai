@@ -431,7 +431,7 @@ def test_ios_missing_pid(sandbox):
         return subprocess.CompletedProcess(argv, 0, "launched without process identifier", "")
 
     with (
-        patch.object(rv, "_detect_flutter_device", return_value=("test-device", "ios")),
+        patch.object(rv, "_detect_flutter_device", return_value=("test-device", "ios", True)),
         patch.object(rv.shutil, "which", side_effect=lambda name: name),
         patch.object(rv.subprocess, "run", side_effect=sim),
         patch.object(rv.time, "sleep"),
@@ -445,7 +445,8 @@ def test_ios_missing_pid(sandbox):
         check.call_count,
         result.mobile_output[-170:],
     )
-    assert not result.passed
+    assert result.executed and not result.passed
+    check.assert_not_called()
 
 
 def test_source_failure_keeps_last_queue(sandbox):

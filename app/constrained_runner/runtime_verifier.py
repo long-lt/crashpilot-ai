@@ -173,32 +173,89 @@ async def _run_web_cdp_async(
         resources.close()
 
 
-def _detect_flutter_device(
-    flutter_bin: str,
-    preferred_id: Optional[str] = None,
-) -> tuple[Optional[str], str]:
-    res = subprocess.run(
-        [flutter_bin, "devices", "--machine"],
+def _run_mobile_command(
+    command: list[str], repo_root: Path, timeout: Optional[int] = None, *,
+    writable: bool = False, outputs: tuple[Path, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Chạy lệnh kiểm thử mobile trực tiếp trên máy Mac để dùng iOS Simulator không bị chặn bởi sandbox."""
+    env = dict(os.environ)
+    env["CI"] = "1"
+    return subprocess.run(
+        command,
+        cwd=str(repo_root),
+        env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=20,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _detect_booted_ios_simulator(
+    repo_root: Path,
+    preferred_id: Optional[str] = None,
+) -> Optional[str]:
+    xcrun = shutil.which("xcrun")
+    if not xcrun:
+        return None
+    res = _run_mobile_command([xcrun, "simctl", "list", "devices", "booted", "-j"], repo_root, timeout=15)
+    if res.returncode != 0:
+        return None
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    devices_by_runtime = payload.get("devices")
+    if not isinstance(devices_by_runtime, dict):
+        return None
+    for runtime, items in devices_by_runtime.items():
+        if "ios" not in str(runtime).lower() or not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("state") != "Booted" or item.get("isAvailable") is False:
+                continue
+            udid = str(item.get("udid") or "").strip()
+            if udid and (not preferred_id or udid == preferred_id):
+                return udid
+    return None
+
+
+def _detect_flutter_device(
+    flutter_bin: str,
+    repo_root: Path,
+    preferred_id: Optional[str] = None,
+) -> tuple[Optional[str], str, bool]:
+    ios_sim_id = _detect_booted_ios_simulator(repo_root, preferred_id=preferred_id)
+    if ios_sim_id:
+        return ios_sim_id, "ios", True
+
+    res = _run_mobile_command(
+        [flutter_bin, "devices", "--machine", "--device-timeout", "5"],
+        repo_root,
+        timeout=60,
     )
     if res.returncode != 0:
-        return None, ""
+        detail = (res.stderr or res.stdout).strip()[-600:]
+        raise RuntimeError(f"flutter devices thất bại (exit {res.returncode}): {detail}")
     try:
         devices = json.loads(res.stdout)
-        if preferred_id:
-            for d in devices:
-                if str(d.get("id")) == preferred_id:
-                    return preferred_id, str(d.get("targetPlatform") or "").lower()
-            return preferred_id, ""
-        for d in devices:
-            target = str(d.get("targetPlatform") or "").lower()
-            if "ios" in target or "android" in target:
-                return str(d.get("id")), target
-    except Exception:
-        return None, ""
-    return None, ""
+    except json.JSONDecodeError:
+        return None, "", False
+    if not isinstance(devices, list):
+        return None, "", False
+    for device in devices:
+        if not isinstance(device, dict):
+            continue
+        device_id = str(device.get("id") or "")
+        target = str(device.get("targetPlatform") or "").lower()
+        if device_id and (not preferred_id or device_id == preferred_id) and ("ios" in target or "android" in target):
+            return device_id, target, device.get("emulator") is not False
+    return None, "", False
 
 
 def _run_ios_simulator_smoke(
@@ -220,13 +277,11 @@ def _run_ios_simulator_smoke(
         outputs.append("[iOS Simulator] Không tìm thấy lệnh xcrun trên máy.")
         return
 
-    build_timeout = max(int(cfg.timeout_sec or 180), 180)
-    build_res = subprocess.run(
+    build_res = _run_mobile_command(
         [flutter_bin, "build", "ios", "--simulator", "--debug"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=build_timeout,
+        repo_root,
+        timeout=cfg.timeout_sec,
+        writable=True,
     )
     build_tail = (build_res.stdout + "\n" + build_res.stderr).strip()[-1500:]
     outputs.append(f"[flutter build ios --simulator --debug] (exit {build_res.returncode})\n{build_tail}")
@@ -240,11 +295,11 @@ def _run_ios_simulator_smoke(
         outcome.passed = False
         outputs.append(f"[iOS Simulator] Không tìm thấy file .app sau khi build tại {sim_dir}.")
         return
-    app_path = app_bundles[0]
+    app_path = app_bundles[0].resolve()
 
     info_plist = app_path / "Info.plist"
     bundle_id = ""
-    if info_plist.is_file():
+    if app_path.is_relative_to(repo_root) and info_plist.resolve().is_relative_to(app_path) and info_plist.is_file():
         try:
             with info_plist.open("rb") as f:
                 plist_data = plistlib.load(f)
@@ -256,22 +311,20 @@ def _run_ios_simulator_smoke(
         outputs.append(f"[iOS Simulator] Không đọc được CFBundleIdentifier từ {info_plist}.")
         return
 
-    install_res = subprocess.run(
+    install_res = _run_mobile_command(
         [xcrun, "simctl", "install", device_id, str(app_path)],
-        capture_output=True,
-        text=True,
-        timeout=60,
+        repo_root,
+        timeout=cfg.timeout_sec,
     )
     if install_res.returncode != 0:
         outcome.passed = False
         outputs.append(f"[xcrun simctl install] FAIL: {(install_res.stdout + install_res.stderr).strip()[-600:]}")
         return
 
-    launch_res = subprocess.run(
+    launch_res = _run_mobile_command(
         [xcrun, "simctl", "launch", device_id, bundle_id],
-        capture_output=True,
-        text=True,
-        timeout=30,
+        repo_root,
+        timeout=cfg.timeout_sec,
     )
     launch_out = (launch_res.stdout + "\n" + launch_res.stderr).strip()
     if launch_res.returncode != 0:
@@ -323,6 +376,8 @@ def _run_flutter_mobile(
     repo_root: Path,
     cfg: RuntimeVerifierConfig,
     artifacts_dir: Path,
+    *,
+    live: bool,
 ) -> RuntimeVerifyOutcome:
     flutter_bin = shutil.which("flutter")
     if not flutter_bin:
@@ -330,7 +385,9 @@ def _run_flutter_mobile(
             executed=False, mode="flutter_mobile", passed=False, skipped_reason="Không tìm thấy lệnh flutter trong PATH."
         )
 
-    device_id, target_platform = _detect_flutter_device(flutter_bin, preferred_id=cfg.device_id)
+    device_id, target_platform, simulated = _detect_flutter_device(
+        flutter_bin, repo_root, preferred_id=cfg.device_id,
+    )
     if not device_id:
         return RuntimeVerifyOutcome(
             executed=False,
@@ -343,14 +400,15 @@ def _run_flutter_mobile(
     outputs: list[str] = []
 
     # 1. Chạy integration_test nếu tồn tại
-    target_path = repo_root / cfg.test_target
+    target_path = (repo_root / cfg.test_target).resolve()
+    if not target_path.is_relative_to(repo_root):
+        raise ValueError("Đường dẫn kiểm thử Flutter phải nằm trong worktree.")
     if target_path.exists():
-        res = subprocess.run(
-            [flutter_bin, "test", cfg.test_target, "-d", device_id],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
+        res = _run_mobile_command(
+            [flutter_bin, "test", str(target_path), "-d", device_id],
+            repo_root,
             timeout=cfg.timeout_sec,
+            writable=True,
         )
         tail = (res.stdout + "\n" + res.stderr).strip()[-1000:]
         outputs.append(f"[flutter test {cfg.test_target}]\n{tail}")
@@ -359,8 +417,8 @@ def _run_flutter_mobile(
 
     # 2. Chạy Android Monkey Fuzzing nếu cấu hình android_package + monkey_events > 0
     adb_bin = shutil.which("adb")
-    if cfg.android_package and cfg.monkey_events > 0 and adb_bin:
-        m_res = subprocess.run(
+    if "android" in target_platform and cfg.android_package and cfg.monkey_events > 0 and adb_bin:
+        m_res = _run_mobile_command(
             [
                 adb_bin,
                 "-s",
@@ -374,8 +432,7 @@ def _run_flutter_mobile(
                 "-v",
                 str(cfg.monkey_events),
             ],
-            capture_output=True,
-            text=True,
+            repo_root,
             timeout=cfg.timeout_sec,
         )
         m_out = (m_res.stdout + "\n" + m_res.stderr).strip()
@@ -385,7 +442,7 @@ def _run_flutter_mobile(
             outcome.passed = False
 
     # 3. Nếu repo chưa có integration_test và đang chạy trên iOS Simulator -> build & launch smoke test thật
-    if not outputs and "ios" in target_platform:
+    if not outputs and simulated and "ios" in target_platform:
         _run_ios_simulator_smoke(flutter_bin, repo_root, device_id, cfg, artifacts_dir, outcome, outputs)
 
     if not outputs:
@@ -400,6 +457,8 @@ def run_runtime_verifier(
     repo_root: Path,
     cfg: Optional[RuntimeVerifierConfig],
     artifacts_dir: Path,
+    *,
+    live: bool = False,
 ) -> RuntimeVerifyOutcome:
     """Chạy Giai đoạn 4 Runtime Verifier (Web CDP Fuzzing hoặc Flutter Mobile)."""
     if not cfg or not cfg.enabled:
@@ -407,12 +466,10 @@ def run_runtime_verifier(
 
     if cfg.mode == "flutter_mobile":
         try:
-            return _run_flutter_mobile(repo_root, cfg, artifacts_dir)
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            reason = f"Kiểm định mobile thất bại: {exc}"
+            return _run_flutter_mobile(repo_root.resolve(), cfg, artifacts_dir, live=live)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             return RuntimeVerifyOutcome(
-                executed=False, mode=cfg.mode, passed=False, skipped_reason=reason,
-                mobile_output=reason,
+                mode="flutter_mobile", passed=False, skipped_reason=str(exc), mobile_output=str(exc),
             )
 
     # Chạy Playwright async trên thread riêng để an toàn khi gọi bên trong asyncio event loop

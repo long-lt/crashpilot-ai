@@ -10,7 +10,7 @@ import asyncio
 import fnmatch
 import json
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -22,7 +22,6 @@ from app.constrained_runner import (
     ConstraintConfig,
     PipelineRunReport,
 )
-from app.constrained_runner.models import RuntimeVerifierConfig
 from app.context_collector import (
     CollectionResult,
     ContextCollectorManager,
@@ -119,7 +118,7 @@ def _is_project_due(proj: dict, scan_state: dict[str, str], now: datetime) -> bo
     try:
         last_dt = datetime.fromisoformat(raw_last.replace("Z", "+00:00"))
         if last_dt.tzinfo is None:
-            last_dt = last_dt.replace(tzinfo=timezone.utc)
+            last_dt = last_dt.replace(tzinfo=UTC)
         return (now - last_dt).total_seconds() >= interval_min * 60
     except Exception:
         return True
@@ -156,7 +155,7 @@ async def run_autopilot_cycle(
             raise ValueError("Dự án không tồn tại hoặc đang tắt.")
 
     resolved_scan_state = Path(scan_state_path) if scan_state_path else Path(store_path).with_name("scan_state.json")
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     scan_state = _load_scan_state(resolved_scan_state)
     if respect_schedule and not project_key and not has_target_clusters:
         due_projects = [p for p in projects if _is_project_due(p, scan_state, now_utc)]
@@ -179,13 +178,9 @@ async def run_autopilot_cycle(
     failed_crashlytics: dict[str, str] = {}
     if has_crashlytics and not skip_browser_sync and not has_target_clusters:
         print("\n>>> [Giai đoạn 1/3] Đồng bộ nguồn Firebase Crashlytics từ projects.yaml...")
-        if len(due_keys) == 1:
-            sync_target = next(iter(due_keys))
-        else:
-            sync_target = project_key
         sync_results = await sync_crashlytics(
             projects_file=projects_file,
-            project_key=sync_target,
+            project_key=next(iter(due_keys)) if len(due_keys) == 1 else project_key,
             project_keys=due_keys,
             fetch_details_limit=fetch_details_limit,
             headless=headless,
@@ -250,7 +245,7 @@ async def run_autopilot_cycle(
                 sess.close()
 
     if discovery_only:
-        finished_iso = datetime.now(timezone.utc).isoformat()
+        finished_iso = datetime.now(UTC).isoformat()
         for k in due_keys:
             scan_state[k] = finished_iso
         _save_scan_state(resolved_scan_state, scan_state)
@@ -312,7 +307,7 @@ async def run_autopilot_cycle(
 
         max_per_cycle = int(exec_cfg.get("max_clusters_per_cycle", 3))
         used = per_project_count.get(cluster.project_key, 0)
-        if not has_target_clusters and used >= max_per_cycle:
+        if not has_target_clusters and max_per_cycle > 0 and used >= max_per_cycle:
             continue
 
         repo_path = str(proj.get("repository_path") or "").strip()
@@ -378,7 +373,11 @@ async def run_autopilot_cycle(
             verified = prev_run.overall_status.startswith("VERIFIED") or prev_run.overall_status in {
                 "DRY_RUN_VERIFIED", "PUSHED_BRANCH", "AUTO_MERGED",
             }
-            pending_checklist = not prev_run.dry_run and any(e.checklist_item for e in cluster.events)
+            pending_checklist = (
+                not prev_run.dry_run
+                and bool(exec_cfg.get("auto_create_pr", False))
+                and any(e.checklist_item for e in cluster.events)
+            )
             if not has_target_clusters and not reopened and same_mode and verified and not pending_checklist and (
                 prev_run.cluster_impact is None or prev_run.cluster_impact >= cluster.total_impact
             ):
@@ -390,7 +389,7 @@ async def run_autopilot_cycle(
 
             fail_count, failed_base = consecutive_failures.get((cluster.project_key, cluster.cluster_id), (0, None))
             max_fail_streak = int(exec_cfg.get("max_consecutive_failures", 2))
-            if not has_target_clusters and not reopened and same_mode and not prev_run.dry_run and fail_count >= max_fail_streak and repo_exists:
+            if not has_target_clusters and not reopened and same_mode and not prev_run.dry_run and max_fail_streak > 0 and fail_count >= max_fail_streak and repo_exists:
                 cur_head = None
                 try:
                     import subprocess as _sp
@@ -410,28 +409,39 @@ async def run_autopilot_cycle(
                     )
                     continue
 
-        rv_raw = exec_cfg.get("runtime_verifier")
-        runtime_verifier = RuntimeVerifierConfig.model_validate(rv_raw) if isinstance(rv_raw, dict) else None
+        constraint = ConstraintConfig.from_project_config(proj, repository_path=repo_path)
+        resume_step = None
+        if (
+            prev_run
+            and prev_run.repository_path == repo_path
+            and not prev_run.dry_run
+            and not bool(exec_cfg.get("dry_run", True))
+            and bool(exec_cfg.get("resume_failed_step", False))
+            and prev_run.overall_status in {"FAILED", "VERIFICATION_FAILED", "INTERRUPTED", "BLOCKED"}
+        ):
+            failed_steps = [s.step_number for s in prev_run.steps if s.status.value in {"failed", "blocked"}]
+            resume_step = failed_steps[0] if failed_steps else 3
+            if resume_step == 4:
+                s4 = next((s for s in prev_run.steps if s.step_number == 4), None)
+                s4_det = (s4.details or {}) if s4 else {}
+                if s4_det.get("stage_4a") == "FAIL" or s4_det.get("stage_4c") == "FAIL":
+                    resume_step = 3
 
-        constraint = ConstraintConfig(
-            repository_path=repo_path,
-            dry_run=bool(exec_cfg.get("dry_run", True)),
-            **{key: exec_cfg[key] for key in ("protected_branches", "forbidden_path_patterns") if key in exec_cfg},
-            base_branch=str(exec_cfg.get("base_branch", "main")),
-            mechanical_checks=exec_cfg.get("mechanical_checks") or [],
-            verify_commands=exec_cfg.get("verify_commands") or [],
-            runtime_verifier=runtime_verifier,
-            executor_command=exec_cfg.get("executor_command"),
-            verifier_command=exec_cfg.get("verifier_command"),
-            max_retries=int(exec_cfg.get("max_retries", 1)),
-            auto_create_pr=bool(exec_cfg.get("auto_create_pr", False)),
-            auto_merge=bool(exec_cfg.get("auto_merge", False)),
-        )
-        report = runner.run(
-            cluster,
-            constraint,
-            task_id=task_id,
-        )
+        if resume_step is not None and resume_step >= 3:
+            print(f"  * [resume] [{cluster.project_key}] {cluster.cluster_id} tiếp tục từ Bước {resume_step}/4 (run: {prev_run.run_id})...")
+            report = runner.resume_from_step(
+                run_id=prev_run.run_id,
+                cluster=cluster,
+                config=constraint,
+                from_step=resume_step,
+                task_id=task_id,
+            )
+        else:
+            report = runner.run(
+                cluster,
+                constraint,
+                task_id=task_id,
+            )
         runs.append(report)
         latest_by_cluster[(cluster.project_key, cluster.cluster_id)] = report
         if report.overall_status == "BLOCKED" and not repo_exists:
@@ -443,6 +453,26 @@ async def run_autopilot_cycle(
             f"  * [{report.project_key}] {report.cluster_id} ({report.track.value}) "
             f"=> {report.overall_status} ({step_summary})"
         )
+        if db_session is not None or default_store:
+            from app.db.database import SessionLocal
+            from app.db.task_lifecycle import sync_tasks_for_project
+
+            own_db = db_session is None
+            sess = SessionLocal() if own_db else db_session
+            try:
+                cls_dicts = [c.model_dump(mode="json") for c in collection.clusters]
+                all_run_dicts = [r.model_dump(mode="json") for r in [*runs, *existing_runs]]
+                sync_tasks_for_project(sess, cluster.project_key, cls_dicts, all_run_dicts, record_discovery=False)
+            finally:
+                if own_db:
+                    sess.close()
+
+        run_ok = report.overall_status.startswith("VERIFIED") or report.overall_status in {
+            "DRY_RUN_VERIFIED", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED", "PR_CLOSED",
+        }
+        if not has_target_clusters and not run_ok:
+            print(f"  ! [{report.project_key}] Dừng chu trình tại {cluster.cluster_id} do tác vụ chưa hoàn thành ({report.overall_status}).")
+            break
 
     if (runs or refreshed_merge) and (db_session is not None or default_store):
         from app.db.database import SessionLocal
@@ -460,7 +490,7 @@ async def run_autopilot_cycle(
                 sess.close()
 
     if not has_target_clusters:
-        finished_iso = datetime.now(timezone.utc).isoformat()
+        finished_iso = datetime.now(UTC).isoformat()
         for k in due_keys:
             scan_state[k] = finished_iso
         _save_scan_state(resolved_scan_state, scan_state)

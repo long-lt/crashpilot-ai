@@ -141,6 +141,7 @@ def test_upgrade_preserves_legacy_links_and_does_not_guess_app(db_env):
                          dedup_key="game::legacy-cluster", title="Legacy", latest_run_id="old-run"))
         db.commit()
     with engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_issues_provider")
         for col in ("firebase_app_id", "source_scope", "provider_issue_id"):
             conn.exec_driver_sql(f"ALTER TABLE issues DROP COLUMN {col}")
     database.init_db()
@@ -225,3 +226,49 @@ def test_manual_only_worker_after_optional_startup(monkeypatch):
             await sync.stop()
 
     asyncio.run(check())
+
+
+def test_resync_excludes_superseded_legacy_crash_from_live_queue(db_env, monkeypatch):
+    from app.context_collector.sources import crashlytics_source as source
+    from app.context_collector.queue import EventBufferQueue
+    from app.db.repository import get_all_issues
+
+    _, sessions = db_env
+    monkeypatch.setattr(source, "SessionLocal", sessions)
+    with sessions() as db:
+        old = issue(APP_IDS[0])
+        save_or_update_issue(db, old)
+        save_crash_detail(db, "game", CrashDetail(issue_id="shared", event_id="history"))
+        assert len(source.CrashlyticsContextSource().collect()) == 1
+        for _ in range(2):
+            save_or_update_issue(db, old, firebase_app_id=APP_IDS[0])
+            events = source.CrashlyticsContextSource().collect()
+            cluster, = EventBufferQueue().cluster_events(events)
+            assert cluster.total_impact == 7 and cluster.event_count == 1
+            assert [row.firebase_app_id for row in get_all_issues(db)] == [APP_IDS[0]]
+        assert server.list_projects(db)[0]["issue_count"] == 1
+        assert db.get(IssueModel, ("shared", "game")).details[0].event_id == "history"
+        save_or_update_issue(db, issue(APP_IDS[1]), firebase_app_id=APP_IDS[1])
+        assert {row.firebase_app_id for row in get_all_issues(db)} == set(APP_IDS[:2])
+        assert len(source.CrashlyticsContextSource().collect()) == 2
+
+
+def test_legacy_manual_decision_is_imported_only_once(db_env):
+    engine, sessions = db_env
+    with sessions() as db:
+        db.add(TaskModel(task_id="TASK-1", project_key="game", cluster_id="one",
+                         dedup_key="game::one", title="Manual", raw_status="IN_REVIEW"))
+        db.commit()
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE tasks DROP COLUMN manual_workflow_at")
+        conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN status_manual BOOLEAN DEFAULT 0")
+        conn.exec_driver_sql("UPDATE tasks SET status_manual = 1 WHERE task_id = 'TASK-1'")
+    database.init_db()
+    with sessions() as db:
+        task = db.get(TaskModel, "TASK-1")
+        assert task.manual_workflow_at == task.updated_at
+        task.manual_workflow_at = None
+        db.commit()
+    database.init_db()
+    with sessions() as db:
+        assert db.get(TaskModel, "TASK-1").manual_workflow_at is None

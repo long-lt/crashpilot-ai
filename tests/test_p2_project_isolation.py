@@ -11,7 +11,9 @@ from app.constrained_runner.agents import (
     default_pipeline_steps, load_agent_settings, resolve_agents_for_need, resolve_verifier_agents,
 )
 from app.hardening.rules_manager import load_environment_rules, rollback_rule_change
-from test_crashpilot_review import cycle, sandbox  # noqa: F401
+from test_crashpilot_review import cycle, sandbox as _sandbox
+
+sandbox = _sandbox
 
 
 def test_rules_are_applied_to_correct_project_at_execution_entry(sandbox):
@@ -36,7 +38,13 @@ def test_rules_are_applied_to_correct_project_at_execution_entry(sandbox):
     scope = {}
 
     def stop_at_execution(cluster, track, config, *_args, **_kwargs):
-        scope[cluster.project_key] = (config.forbidden_path_patterns, config.mechanical_checks)
+        commands = []
+        for command in config.mechanical_checks:
+            if command[0] == "/usr/bin/sandbox-exec":
+                assert command[2] == f"SOURCE={repo.resolve()}"
+                command = command[command.index("PYTHONDONTWRITEBYTECODE=1") + 1:]
+            commands.append(command)
+        scope[cluster.project_key] = (config.forbidden_path_patterns, commands)
         raise StopIteration
 
     with patch.object(runner, "step_2_synthesize_brief", side_effect=stop_at_execution):
@@ -171,7 +179,8 @@ def test_removed_assignment_is_no_longer_routed(sandbox, step, track, monkeypatc
 def test_existing_yaml_with_removed_step_overrides_legacy_route(sandbox):
     import yaml
 
-    path = Path("config/agents.yaml")
+    from app.constrained_runner.agents import DEFAULT_AGENTS_CONFIG_PATH
+    path = DEFAULT_AGENTS_CONFIG_PATH
     path.write_text(yaml.safe_dump({
         "routing": {"bug_fix": "agy", "verifier": "codex"},
         "pipeline_steps": {"agent_execution": []},

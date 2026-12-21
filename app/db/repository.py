@@ -1,15 +1,16 @@
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Optional
-from sqlalchemy.orm import Session
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.db.models import CrashDetailModel, IssueModel, ProjectModel
 from app.models.issue import CrashDetail, CrashIssue
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def sync_projects(db: Session, projects_config: list[dict]) -> None:
@@ -156,12 +157,31 @@ def save_crash_detail(
     return model
 
 
+def current_issues(db: Session):
+    """Keep legacy evidence addressable by ID, outside the live feed after resync.
+
+    An unscoped provider ID cannot identify an app. Once scoped evidence exists
+    for that ID in this project, avoid dispatching the ambiguous copy as well.
+    Never collapse two scoped apps or match by title/stack trace.
+    """
+    scoped = aliased(IssueModel)
+    replacement = select(scoped.issue_id).where(
+        scoped.project_key == IssueModel.project_key,
+        scoped.firebase_project_id == IssueModel.firebase_project_id,
+        scoped.provider_issue_id == IssueModel.issue_id,
+        scoped.source_scope.is_not(None),
+        or_(IssueModel.platform.is_(None), scoped.platform.is_(None),
+            scoped.platform == IssueModel.platform),
+    ).exists()
+    return db.query(IssueModel).filter(or_(IssueModel.source_scope.is_not(None), ~replacement))
+
+
 def get_all_issues(
     db: Session,
     project_key: Optional[str] = None,
     platform: Optional[str] = None,
 ) -> list[IssueModel]:
-    query = db.query(IssueModel)
+    query = current_issues(db)
     if project_key:
         query = query.filter(IssueModel.project_key == project_key)
     if platform and platform.strip().lower() not in {"all", ""}:
