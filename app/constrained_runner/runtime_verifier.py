@@ -2,6 +2,7 @@ from contextlib import ExitStack
 import asyncio
 import concurrent.futures
 import json
+import logging
 import os
 import signal
 import socket
@@ -16,6 +17,11 @@ from pydantic import BaseModel, Field
 
 from app.constrained_runner.isolation import isolated_command
 from app.constrained_runner.models import RuntimeVerifierConfig
+
+
+logger = logging.getLogger(__name__)
+_SIMCTL_TIMEOUT_SEC = 45
+_SIMCTL_RETRY_DELAYS = (2, 4)
 
 
 class RuntimeVerifyOutcome(BaseModel):
@@ -201,7 +207,26 @@ def _detect_booted_ios_simulator(
     xcrun = shutil.which("xcrun")
     if not xcrun:
         return None
-    res = _run_mobile_command([xcrun, "simctl", "list", "devices", "booted", "-j"], repo_root, timeout=15)
+    # CoreSimulator can still stall just after bootstatus reports success.
+    # Retry only the read-only query, never a build, launch or test.
+    command = [xcrun, "simctl", "list", "devices", "booted", "-j"]
+    attempts = len(_SIMCTL_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            res = _run_mobile_command(command, repo_root, timeout=_SIMCTL_TIMEOUT_SEC)
+            break
+        except subprocess.TimeoutExpired as exc:
+            if attempt == attempts:
+                raise RuntimeError(
+                    f"simctl list devices booted: hết thời gian sau {attempts} lần thử "
+                    f"({_SIMCTL_TIMEOUT_SEC} giây mỗi lần)."
+                ) from exc
+            delay = _SIMCTL_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "simctl list devices booted timed out after %ds (attempt %d/%d), retrying in %ds",
+                _SIMCTL_TIMEOUT_SEC, attempt, attempts, delay,
+            )
+            time.sleep(delay)
     if res.returncode != 0:
         return None
     try:
@@ -363,7 +388,7 @@ def _run_ios_simulator_smoke(
             [xcrun, "simctl", "terminate", device_id, bundle_id],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=_SIMCTL_TIMEOUT_SEC,
         )
 
     outputs.append(
