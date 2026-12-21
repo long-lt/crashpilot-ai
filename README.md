@@ -23,6 +23,26 @@ database in `data/`. Add your first project with **Add Project** in the sidebar.
 Crash records, run reports, and browser sessions are stored locally and excluded
 from Git.
 
+Setting `CRASHPILOT_SYNC_INTERVAL_MIN=0` disables periodic cycles only; **Run Now**
+still uses the same single worker. The 7-day task trend counts each project/cluster
+once for creation and once for its first recorded non-preview completion (UTC);
+raw crashes and dry-run results are not completed tasks.
+
+Crashlytics issue and event evidence is scoped to the Firebase app. Older rows
+without app provenance and browser rows without a provider issue ID are kept
+for review rather than merged by display title or reassigned; they may coexist
+with newly scoped rows. The additive SQLite upgrade leaves existing IDs,
+evidence links and task history in place. Back up the database before upgrading.
+
+Environment rules with no project are global. Project-only path rules and
+mechanical checks are stored under `project_rules`, and project audit/diff
+rules carry `project_key`. Existing unscoped rules stay global; review old
+unscoped entries if they were meant for only one project. A rollback is
+refused if the rule file has newer edits rather than silently overwriting them.
+Project settings accept JSON booleans, and editing a project does not recreate
+it after deletion. An explicitly removed Agent slot is disabled, not inherited
+from obsolete routing entries.
+
 ## Configure projects
 
 To configure projects by hand, copy `config/projects.example.yaml` to
@@ -67,5 +87,29 @@ an input source failure exits with status 3 and preserves that source’s last g
 ### Live agent permissions on macOS
 
 Each executor receives a temporary home, a private Git index and write access to its task worktree. The verifier reads the complete patch at `CRASHPILOT_DIFF_PATH` and has read-only access to the worktree. Checks and agents run without the desktop session's credentials. An agent profile can explicitly name required environment variables in `credential_env`. A network-backed CLI can use an operator-managed HTTP(S) proxy via `loopback_proxy_port`; the profile can connect only to that local port. Configure the proxy to allow the required provider. Authentication stored in the user's normal home is outside the agent's scope.
+
+**Live migration.** CLI agents now start offline with a fresh profile. If you previously
+relied on an interactive CLI login, set the names of the provider's automation secrets
+in `credential_env` and the port of an operator-managed proxy in `loopback_proxy_port`
+in the matching profile in `config/agents.yaml`. Supply secret values through the
+launching environment. Keep secret values out of YAML. Use the agent test button
+before enabling Live. A CLI that requires interactive Keychain access or unrestricted
+outbound connections will need a compatible automation profile.
+
+### Retry and task state
+
+- Reopen a cancelled, held or manually completed task before running it again.
+- Automatic cycles retain the queue of projects outside the scan. A failed Firebase
+  sync leaves cached events visible without dispatching them in that cycle.
+- A retry of step 4 must verify the original patch. If its identity cannot be
+  established, run step 3 again. An empty patch leaves the source checkbox open.
+- A PR awaiting merge stays in review. A PR closed without merge is blocked.
+
+### Regression checks
+
+Install development dependencies with `python -m pip install -e '.[dev]'` and run
+`python -m pytest -q`. The tests create disposable Git repositories and databases.
+They do not publish branches or contact Firebase. Native sandbox enforcement
+checks require macOS.
 
 Project execution settings accept `protected_branches` (shell-style branch patterns). Protected base branches permit PR creation and require manual merge. The default protects `main`, `master` and `production`. Preview uses the current working files as its baseline, so the verification diff shows changes produced during the preview.

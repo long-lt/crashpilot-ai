@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, Text
 from sqlalchemy.orm import relationship
 
@@ -6,7 +6,7 @@ from app.db.database import Base
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class ProjectModel(Base):
@@ -31,6 +31,9 @@ class IssueModel(Base):
     project_key = Column(String(100), ForeignKey("projects.key"), nullable=False, primary_key=True)
     firebase_project_id = Column(String(150), nullable=False)
     platform = Column(String(50), nullable=True)
+    firebase_app_id = Column(String(150), nullable=True)
+    source_scope = Column(String(255), nullable=True)
+    provider_issue_id = Column(String(150), nullable=True)
     title = Column(String(500), nullable=False)
     subtitle = Column(Text, nullable=True)
     issue_type = Column(String(50), default="fatal")
@@ -44,7 +47,16 @@ class IssueModel(Base):
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     project = relationship("ProjectModel", back_populates="issues")
-    details = relationship("CrashDetailModel", back_populates="issue", cascade="all, delete-orphan")
+    details = relationship(
+        "CrashDetailModel", back_populates="issue", cascade="all, delete-orphan",
+        order_by="CrashDetailModel.id",
+    )
+
+    @property
+    def identity_status(self) -> str:
+        if self.firebase_app_id and self.provider_issue_id:
+            return "app_scoped"
+        return "provisional" if self.source_scope else "unresolved"
 
 
 class CrashDetailModel(Base):
@@ -90,6 +102,7 @@ class TaskModel(Base):
     category = Column(String(50), default="other")
     priority = Column(String(20), default="medium")  # high | medium | low
     priority_manual = Column(Boolean, default=False)
+    manual_workflow_at = Column(DateTime, nullable=True)
     specialist = Column(String(50), default="bug_fix")  # bug_fix | performance | code_gardening | experimental
     status = Column(String(40), default="ready")  # ready | running | verifying | completed | preview | failed | skipped
     raw_status = Column(String(80), default="READY")

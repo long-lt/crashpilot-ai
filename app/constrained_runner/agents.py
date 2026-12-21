@@ -3,7 +3,8 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+import tempfile
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Optional
 import yaml
@@ -213,18 +214,33 @@ def _parse_agy_models_output(stdout: str) -> list[str]:
     return models
 
 
+def _profile_query(profile: AgentProfile, command: list[str], timeout: int) -> subprocess.CompletedProcess:
+    """Model listing and health probes use the same isolation as real tasks."""
+    from app.constrained_runner.isolation import run_agent
+
+    with tempfile.TemporaryDirectory(prefix="crashpilot-probe-") as folder:
+        return run_agent(
+            command, Path(folder), writable=False, inputs=[], variables={"CI": "1"},
+            timeout=timeout, credential_names=profile.credential_env,
+            proxy_port=profile.loopback_proxy_port,
+        )
+
+
 def discover_agent_models(
     agent_id: str,
     binary: str,
     resolved_path: Optional[str],
     force_refresh: bool = False,
+    profile: AgentProfile | None = None,
 ) -> tuple[list[str], str]:
     """Lấy 100% danh sách model THẬT trực tiếp từ nền tảng / CLI của từng loại Agent (Zero Mock Policy)."""
-    import urllib.request
+    import http.client
+    from urllib.parse import urlsplit
 
     if not force_refresh and agent_id in AGENT_MODELS_CACHE and AGENT_MODELS_CACHE[agent_id][0]:
         return AGENT_MODELS_CACHE[agent_id]
 
+    profile = profile or AgentProfile(label=agent_id, binary=binary)
     home = Path.home()
     bname = Path(binary).name.lower()
     models: list[str] = []
@@ -232,15 +248,15 @@ def discover_agent_models(
 
     if bname == "claude" or agent_id == "claude":
         cfg_file = home / ".claude" / "settings.json"
-        base_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
-        api_key = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY") or ""
+        # Local settings may supply model names, never desktop authentication.
+        allowed = {key: os.environ[key] for key in profile.credential_env if key in os.environ}
+        base_url = allowed.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+        api_key = allowed.get("ANTHROPIC_AUTH_TOKEN") or allowed.get("ANTHROPIC_API_KEY")
         if cfg_file.is_file():
             try:
                 data = json.loads(cfg_file.read_text(encoding="utf-8", errors="ignore"))
                 env_map = data.get("env") or {}
                 detected_default = str(env_map.get("ANTHROPIC_MODEL") or data.get("model") or "").strip()
-                base_url = str(env_map.get("ANTHROPIC_BASE_URL") or base_url).strip()
-                api_key = str(env_map.get("ANTHROPIC_AUTH_TOKEN") or env_map.get("ANTHROPIC_API_KEY") or api_key).strip()
                 for k in (
                     "ANTHROPIC_MODEL",
                     "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -254,39 +270,36 @@ def discover_agent_models(
                         models.append(v)
             except Exception:
                 pass
-        if base_url and api_key:
+        if base_url and api_key and profile.loopback_proxy_port:
+            # Use an explicit CONNECT tunnel. Ambient proxy exclusions must not
+            # create a direct connection when the configured proxy is unavailable.
+            conn = http.client.HTTPSConnection("127.0.0.1", profile.loopback_proxy_port, timeout=5)
             try:
-                url = f"{base_url.rstrip('/')}/v1/models"
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "x-api-key": api_key,
-                        "anthropic-version": "2023-06-01",
-                        "User-Agent": "claude-cli",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                target = urlsplit(base_url)
+                if target.scheme != "https" or not target.hostname:
+                    raise ValueError("Only HTTPS is supported for model discovery")
+                conn.set_tunnel(target.hostname, target.port or 443)
+                conn.request("GET", f"{target.path.rstrip('/')}/v1/models", headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "User-Agent": "claude-cli",
+                })
+                with conn.getresponse() as resp:
                     payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
                     for item in payload.get("data") or []:
                         mid = str(item.get("id") or "").strip()
                         if mid and mid not in models:
                             models.append(mid)
-            except Exception:
+            except (ValueError, OSError, http.client.HTTPException):
                 pass
+            finally:
+                conn.close()
 
     elif bname == "gemini" or agent_id == "gemini":
         if resolved_path:
             try:
-                env = {**os.environ, "GEMINI_CLI_TRUST_WORKSPACE": "true"}
-                res = subprocess.run(
-                    [resolved_path, "--list-models"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=8,
-                )
+                res = _profile_query(profile, [resolved_path, "--list-models"], 8)
                 for line in (res.stdout or "").splitlines():
                     m = re.match(r"^\s*([a-zA-Z0-9._-]+)\s+\([^)]+\)\s*$", line)
                     if m:
@@ -301,13 +314,7 @@ def discover_agent_models(
     elif bname == "opencode" or agent_id == "opencode":
         if resolved_path:
             try:
-                res = subprocess.run(
-                    [resolved_path, "models"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
+                res = _profile_query(profile, [resolved_path, "models"], 8)
                 for line in (res.stdout or "").splitlines():
                     val = line.strip()
                     if val and "/" in val and " " not in val and val not in models:
@@ -320,13 +327,7 @@ def discover_agent_models(
     elif bname == "agy" or agent_id == "agy":
         if resolved_path:
             try:
-                res = subprocess.run(
-                    [resolved_path, "models"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                res = _profile_query(profile, [resolved_path, "models"], 20)
                 if res.returncode == 0:
                     models = _parse_agy_models_output(res.stdout or "")
             except Exception:
@@ -376,7 +377,7 @@ def probe_cli_agent(
 ) -> dict:
     """Chạy kiểm tra thực tế (live health probe) xem CLI Agent và model đã chọn có phản hồi tốt không."""
     resolved = shutil.which(profile.binary)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     chosen_model = (model_override if model_override is not None else profile.model).strip()
     if not resolved:
         info = {
@@ -390,36 +391,9 @@ def probe_cli_agent(
         return info
 
     bname = Path(profile.binary).name.lower()
-    import sys as _sys
-    import tempfile as _tempfile
-    from app.constrained_runner.isolation import run_agent as _run_isolated_agent
-
-    def _exec_probe(probe_cmd: list[str], timeout_s: int) -> subprocess.CompletedProcess:
-        if _sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-            with _tempfile.TemporaryDirectory(prefix="crashpilot-probe-") as probe_dir:
-                return _run_isolated_agent(
-                    probe_cmd,
-                    Path(probe_dir),
-                    writable=False,
-                    inputs=[],
-                    variables={"CI": "1"},
-                    timeout=timeout_s,
-                    credential_names=profile.credential_env,
-                    proxy_port=profile.loopback_proxy_port,
-                )
-        env = {**os.environ, "GEMINI_CLI_TRUST_WORKSPACE": "true", "CI": "1"}
-        return subprocess.run(
-            probe_cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=timeout_s,
-        )
-
     if bname == "agy":
         try:
-            res = _exec_probe([resolved, "models"], 20)
+            res = _profile_query(profile, [resolved, "models"], 20)
             combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
             lower = combined.lower()
             parsed_models = _parse_agy_models_output(res.stdout or "") if res.returncode == 0 else []
@@ -444,7 +418,7 @@ def probe_cli_agent(
             else:
                 err_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
                 if "please sign in" in lower or "authentication required" in lower:
-                    msg = f"Cần đăng nhập CLI '{profile.binary}' — chạy '{profile.binary}' trong Terminal để xác thực."
+                    msg = f"Kiểm tra credential_env và loopback_proxy_port của CLI '{profile.binary}'."
                 else:
                     msg = " | ".join(err_lines[-3:]) if err_lines else f"Exit code {res.returncode}"
                 info = {
@@ -486,7 +460,7 @@ def probe_cli_agent(
     cmd = [resolved, *final_args]
     probe_timeout = 8
     try:
-        res = _exec_probe(cmd, probe_timeout)
+        res = _profile_query(profile, cmd, probe_timeout)
         combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         lower = combined.lower()
         fatal_markers = (
@@ -529,7 +503,7 @@ def probe_cli_agent(
         partial = (raw_out + "\n" + raw_err).strip()
         low_partial = partial.lower()
         if "authentication required" in low_partial or "please sign in" in low_partial:
-            msg = f"Cần đăng nhập CLI '{profile.binary}' (Authentication required — chạy '{profile.binary}' trong Terminal để đăng nhập)."
+            msg = f"Kiểm tra credential_env và loopback_proxy_port của CLI '{profile.binary}'."
         else:
             msg = f"Quá thời gian phản hồi (timeout {probe_timeout}s) khi gọi '{profile.binary}' với model '{chosen_model or 'default'}'."
         info = {
@@ -552,12 +526,51 @@ def probe_cli_agent(
     return info
 
 
+PIPELINE_ROUTES = {
+    "collect_group": ("collect_group",),
+    "prepare_context": ("prepare_context",),
+    "agent_execution": ("bug_fix", "performance", "code_gardening", "experimental"),
+    "validate_deliver": ("verifier", "verify_fix"),
+}
+
+
+def sync_step_routing(settings: AgentSettings, steps, *, strict: bool = False) -> None:
+    """Explicit step assignments supersede legacy route entries, including removed slots."""
+    for step_key in steps:
+        routes = PIPELINE_ROUTES[step_key]
+        settings.routing.update(dict.fromkeys(routes, "none"))
+        items = settings.pipeline_steps.get(step_key, [])
+        if len(routes) == 1:
+            if items:
+                settings.routing[step_key] = items[0].agent_id
+            continue
+        seen = set()
+        for item in items:
+            route = item.track
+            if not route:
+                continue
+            if route not in routes or route in seen:
+                if strict:
+                    raise ValueError(f"Phân công không hợp lệ: {step_key}/{route}")
+                continue
+            settings.routing[route] = item.agent_id
+            seen.add(route)
+
+
 def load_agent_settings(path: Path | str | None = None) -> AgentSettings:
     cfg_path = Path(path if path is not None else DEFAULT_AGENTS_CONFIG_PATH)
     if not cfg_path.exists():
         return AgentSettings()
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    return AgentSettings.model_validate(raw)
+    settings = AgentSettings.model_validate(raw)
+    provided = raw.get("pipeline_steps")
+    if isinstance(provided, dict):
+        # A partially stored step map inherits only omitted step defaults, not removed rows.
+        settings.pipeline_steps = {**default_pipeline_steps(settings.routing), **settings.pipeline_steps}
+        sync_step_routing(settings, PIPELINE_ROUTES.keys() & provided.keys())
+    else:
+        settings.pipeline_steps = default_pipeline_steps(settings.routing)
+    return settings
 
 
 def save_agent_settings(settings: AgentSettings, path: Path | str | None = None) -> Path:
@@ -578,7 +591,7 @@ def detect_installed_agents(
     for agent_id, profile in settings.profiles.items():
         resolved = shutil.which(profile.binary)
         available_models, detected_default = discover_agent_models(
-            agent_id, profile.binary, resolved, force_refresh=force_refresh
+            agent_id, profile.binary, resolved, force_refresh=force_refresh, profile=profile
         )
         current_model = (profile.model or "").strip()
         if current_model and current_model not in available_models:

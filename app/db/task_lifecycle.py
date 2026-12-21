@@ -4,28 +4,28 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
-from app.constrained_runner.models import classify_run_status
+from app.constrained_runner.models import classify_run_status, was_self_healed
 from app.db.models import DiscoveryCycleModel, TaskModel
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _parse_iso(value: Any) -> Optional[datetime]:
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
     if not value:
         return None
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
     except Exception:
         return None
 
@@ -40,7 +40,7 @@ def infer_specialist(category_or_track: Optional[str]) -> str:
         return "code_gardening"
     if val == "experimental":
         return "experimental"
-    return "bug_fix"
+    return "experimental"
 
 
 def specialist_label(specialist: Optional[str], lang: str = "vi") -> str:
@@ -168,7 +168,11 @@ def extract_failure_info(
             break
     for att in (det.get("attempts") or [])[-1:]:
         exec_info = att.get("executor") or {}
-        if exec_info.get("error"):
+        if exec_info.get("timeout_sec"):
+            detail_parts.append(f"{exec_info.get('agent')}: hết thời gian sau {exec_info['timeout_sec']}s")
+        elif exec_info.get("exit_code") not in (None, 0):
+            detail_parts.append(f"Executor exit {exec_info['exit_code']}: {str(exec_info.get('stderr_tail') or '')[-260:]}")
+        elif exec_info.get("error"):
             detail_parts.append(str(exec_info["error"]).strip()[:260])
         for chk in att.get("checks") or []:
             if chk.get("passed") is False:
@@ -179,7 +183,11 @@ def extract_failure_info(
     run_id = str(latest_run.get("run_id") or "")
     art_dir = runs_dir / run_id if run_id else None
     worktree_ok = bool(art_dir and (art_dir / "worktree").is_dir())
-    can_resume = bool(run_id and step_num >= 3 and worktree_ok)
+    # Step 4 can restore a recorded attempt from disk even after checkout cleanup.
+    can_restore = (step_num == 4 and det.get("patch_sha256")
+                   and latest_run.get("overall_status") != "PR_CLOSED")
+    retry_checklist = latest_run.get("overall_status") in {"CHECKLIST_UPDATE_FAILED", "CHECKLIST_UPDATE_PENDING"}
+    can_resume = bool(run_id and step_num >= 3 and (worktree_ok or can_restore or retry_checklist))
 
     return {
         "step_number": step_num,
@@ -193,6 +201,14 @@ def extract_failure_info(
     }
 
 
+def task_dispatch_blocked(task: TaskModel | None) -> bool:
+    """A user must explicitly reopen a paused, cancelled or manually completed task."""
+    return task is not None and (
+        task.status in {"skipped", "cancelled", "on_hold"}
+        or task.raw_status in {"ON_HOLD", "CANCELLED", "DONE"}
+    )
+
+
 def map_workflow_status(
     task: TaskModel,
     latest_run: Optional[dict[str, Any]] = None,
@@ -200,7 +216,7 @@ def map_workflow_status(
     """Ánh xạ về 8 trạng thái chuẩn: TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELLED, BLOCKED, ON_HOLD, REOPENED."""
     raw = str(task.raw_status or "").strip().upper()
     if raw in WORKFLOW_STATUSES:
-        if raw == "BLOCKED" and _is_missing_repo_run(latest_run):
+        if raw == "BLOCKED" and not task.manual_workflow_at and _is_missing_repo_run(latest_run):
             return "TODO"
         return raw
     st = str(task.status or "").strip().lower()
@@ -220,7 +236,7 @@ def map_workflow_status(
         "DRY_RUN_VERIFIED",
     }:
         return "IN_REVIEW"
-    if st == "completed" or raw in {"AUTO_MERGED", "VERIFIED_NO_CHANGES", "PR_CLOSED"}:
+    if st == "completed" or raw in {"AUTO_MERGED", "VERIFIED_NO_CHANGES"}:
         return "DONE"
     if st == "failed":
         if _is_missing_repo_run(latest_run):
@@ -236,6 +252,8 @@ def derive_task_status_from_run(run: Optional[dict[str, Any]]) -> tuple[str, str
     if _is_missing_repo_run(run):
         return "ready", "TODO"
     raw = _run_effective_status(run)
+    if raw in {"PR_CREATED", "AUTO_MERGE_REQUESTED"}:
+        return "verifying", raw
     group = classify_run_status(raw)
     if group == "running":
         cur_step = run.get("current_step")
@@ -251,6 +269,38 @@ def derive_task_status_from_run(run: Optional[dict[str, Any]]) -> tuple[str, str
     return "ready", "TODO"
 
 
+def should_refresh_task_workflow(task: TaskModel, latest_run: Optional[dict[str, Any]]) -> bool:
+    if task_dispatch_blocked(task):
+        return False
+    run_id = str((latest_run or {}).get("run_id") or "")
+    has_newer_run = bool(run_id and run_id != str(task.latest_run_id or ""))
+    if task.manual_workflow_at or task.status == "reopened":
+        return has_newer_run
+    return True
+
+
+def task_ui_status(task: TaskModel, latest_run: Optional[dict[str, Any]] = None) -> str:
+    workflow = map_workflow_status(task, latest_run)
+    if workflow in {"TODO", "REOPENED"}:
+        return "pending"
+    if workflow in {"ON_HOLD", "CANCELLED"}:
+        return "inactive"
+    if workflow == "DONE":
+        return "completed"
+    if workflow == "BLOCKED":
+        return "failed"
+    if workflow == "IN_REVIEW" and task.status == "preview":
+        return "preview"
+    return "running"
+
+
+def effective_task_ui_status(task: TaskModel | None, latest_run: Optional[dict[str, Any]]) -> str:
+    if task is None or should_refresh_task_workflow(task, latest_run):
+        status, raw = derive_task_status_from_run(latest_run)
+        return task_ui_status(TaskModel(status=status, raw_status=raw), latest_run)
+    return task_ui_status(task, latest_run)
+
+
 def sync_tasks_for_project(
     db: Session,
     project_key: Optional[str],
@@ -260,6 +310,7 @@ def sync_tasks_for_project(
     record_discovery: bool = False,
     events_collected: Optional[int] = None,
     sources_labels: Optional[list[str]] = None,
+    discovery_status: str = "ok",
 ) -> list[TaskModel]:
     """Đồng bộ idempotent EventCluster + lịch sử Run vào bảng `tasks` (chống trùng lặp)."""
     next_num = _next_task_number(db)
@@ -324,13 +375,14 @@ def sync_tasks_for_project(
         summary_txt = str(ev0.get("body") or c.get("sample_stack_trace") or "").strip()[:2000]
         ev_cnt = int(c.get("event_count") or c.get("total_events") or len(c.get("events") or []))
         impact = int(c.get("total_impact") or ev_cnt)
-        users_cnt = int(c.get("total_users") or 0)
+        from app.context_collector.queue import reported_users
+
+        users_cnt = max(int(c.get("total_users") or 0), reported_users(c.get("events") or []))
         pr_url = verified_pr_by_cluster.get((pk, cid)) or (latest_run.get("pr_url") if latest_run else None)
         latest_rid = str(latest_run.get("run_id") or "") if latest_run else ""
 
         task = by_dedup.get(dedup_key) or by_cluster.get((pk, cid))
         if task:
-            has_newer_run = bool(latest_rid and latest_rid != str(task.latest_run_id or ""))
             _set_if_changed(task, "cluster_id", cid)
             _set_if_changed(task, "dedup_key", dedup_key)
             _set_if_changed(task, "title", str(c.get("title") or task.title or cid)[:500])
@@ -340,9 +392,10 @@ def sync_tasks_for_project(
             if not task.priority_manual:
                 _set_if_changed(task, "priority", prio)
             _set_if_changed(task, "specialist", spec)
-            if task.status != "skipped" or has_newer_run:
+            if should_refresh_task_workflow(task, latest_run):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
+                _set_if_changed(task, "manual_workflow_at", None)
             _set_if_changed(task, "sources_json", json.dumps(src_labels, ensure_ascii=False))
             if c.get("blame_file"):
                 _set_if_changed(task, "blame_file", c.get("blame_file"))
@@ -409,10 +462,10 @@ def sync_tasks_for_project(
 
         task = by_cluster.get((pk, cid)) or by_dedup.get(dedup_key)
         if task:
-            has_newer_run = bool(latest_rid and latest_rid != str(task.latest_run_id or ""))
-            if task.status != "skipped" or has_newer_run:
+            if should_refresh_task_workflow(task, latest_run):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
+                _set_if_changed(task, "manual_workflow_at", None)
             _set_if_changed(task, "specialist", spec)
             if latest_rid:
                 _set_if_changed(task, "latest_run_id", latest_rid)
@@ -466,7 +519,7 @@ def sync_tasks_for_project(
                 clusters_detected=len(proj_clusters),
                 tasks_created=created_cnt,
                 tasks_updated=updated_cnt,
-                status="ok",
+                status=discovery_status,
                 created_at=now,
             )
         )
@@ -490,12 +543,9 @@ def serialize_task(
     except Exception:
         sources = ["Crashlytics"]
     primary_source = sources[0] if sources else "Crashlytics"
-    # Tương thích ngược với UI filter cũ ('ready' vẫn có thể hiển thị status_group chuẩn)
-    ui_status = "pending" if task.status == "ready" else ("running" if task.status == "verifying" else task.status)
     workflow_status = map_workflow_status(task, latest_run)
+    ui_status = task_ui_status(task, latest_run)
     failure_info = extract_failure_info(latest_run)
-    if workflow_status == "TODO" and ui_status == "failed":
-        ui_status = "pending"
     return {
         "task_id": task.task_id,
         "id": task.cluster_id,  # giữ `id` tương thích ngược cho các liên kết theo cluster_id
@@ -600,9 +650,7 @@ def extract_verification_matrix(run: dict[str, Any], runs_dir: Path = Path("data
     # --- Overall Result ---
     if is_running:
         result = "Running"
-    elif s4 and s4.get("status") == "passed":
-        result = "PASS"
-    elif overall in {"DRY_RUN_VERIFIED", "VERIFIED_READY_FOR_PR", "VERIFIED_NO_CHANGES", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED"}:
+    elif s4 and s4.get("status") == "passed" or overall in {"DRY_RUN_VERIFIED", "VERIFIED_READY_FOR_PR", "VERIFIED_NO_CHANGES", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED"}:
         result = "PASS"
     elif not s4:
         if overall in {"VERIFICATION_FAILED", "VERIFICATION_INSUFFICIENT"}:
@@ -672,7 +720,7 @@ def extract_verification_matrix(run: dict[str, Any], runs_dir: Path = Path("data
             )
 
     pr_info = s4_det.get("pr") or {}
-    self_healed = len(attempts_structured) > 1 or len(raw_attempts) > 1
+    self_healed = was_self_healed(run)
     return {
         "run_id": run_id,
         "cluster_id": run.get("cluster_id"),

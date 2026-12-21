@@ -37,10 +37,8 @@ class CodeAuditContextSource(ContextSource):
             load_environment_rules(self.env_rules_path)
             if self.env_rules_path
             else load_environment_rules()
-        )
+        ).for_project(project_key)
         for r in env_rules.custom_audit_rules:
-            if getattr(r, "project_key", None) and project_key and r.project_key != project_key:
-                continue
             try:
                 patterns.append((r.id, r.severity, re.compile(r.pattern), {e.lower() for e in r.extensions}))
             except re.error:

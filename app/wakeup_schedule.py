@@ -8,11 +8,13 @@ Kết hợp cả 2 cơ chế thật trên hệ điều hành (Zero Mock Policy):
 """
 from __future__ import annotations
 
+import argparse
 import os
 import platform
 import plistlib
 import re
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -29,7 +31,8 @@ CRON_TAG = "# crashpilot-ai-sync"
 LAUNCHD_LABEL = "com.crashpilot.wakeup"
 
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
-CRON_FIELD_RE = re.compile(r"^[\d*/,-]+$")
+CRON_FIELD_RE = re.compile(r"^[0-9*/,-]+$")
+CRON_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 
 
 class WakeupConfig(BaseModel):
@@ -54,6 +57,8 @@ def validate_cron_expr(expr: str) -> str:
     parts = (expr or "").strip().split()
     if len(parts) != 5 or not all(CRON_FIELD_RE.match(p) for p in parts):
         raise ValueError(f"Biểu thức cron không hợp lệ '{expr}' (cần đủ 5 trường, ví dụ '0 8 * * *').")
+    for token, (low, high) in zip(parts, CRON_RANGES):
+        _expand_cron_field(token, low, high)
     return " ".join(parts)
 
 
@@ -62,50 +67,77 @@ def _expand_cron_field(token: str, min_val: int, max_val: int) -> list[int] | No
         return None
     values: set[int] = set()
     for part in token.split(","):
-        step = 1
-        if "/" in part:
-            base, step_str = part.split("/", 1)
-            step = max(1, int(step_str))
-        else:
-            base = part
+        base, slash, step_str = part.partition("/")
+        if slash and (not step_str.isdigit() or int(step_str) < 1):
+            raise ValueError(f"Bước nhảy cron không hợp lệ '{part}'.")
+        step = int(step_str) if slash else 1
         if base == "*":
             start, end = min_val, max_val
         elif "-" in base:
             s_str, e_str = base.split("-", 1)
             start, end = int(s_str), int(e_str)
         else:
+            if slash:
+                raise ValueError(f"Bước nhảy cron cần dùng với '*' hoặc một khoảng: '{part}'.")
             start = end = int(base)
-        for v in range(start, end + 1, step):
-            if min_val <= v <= max_val:
-                values.add(v)
-    return sorted(values)
+        if not min_val <= start <= end <= max_val:
+            raise ValueError(f"Giá trị cron ngoài khoảng {min_val}–{max_val}: '{part}'.")
+        values.update(range(start, end + 1, step))
+    return None if len(values) == max_val - min_val + 1 else sorted(values)
+
+
+def _cron_fields(expr: str) -> tuple[list[str], list[list[int] | None]]:
+    tokens = validate_cron_expr(expr).split()
+    values = [_expand_cron_field(token, low, high) for token, (low, high) in zip(tokens, CRON_RANGES)]
+    if values[4] is not None:
+        weekdays = sorted({day % 7 for day in values[4]})
+        values[4] = None if len(weekdays) == 7 else weekdays
+    return tokens, values
+
+
+def _uses_day_union(tokens: list[str]) -> bool:
+    return not (tokens[2].startswith("*") or tokens[4].startswith("*"))
+
+
+def _cron_matches(expr: str, now: datetime) -> bool:
+    tokens, fields = _cron_fields(expr)
+    minute, hour, day, month, weekday = (
+        permitted is None or value in permitted
+        for value, permitted in zip(
+            (now.minute, now.hour, now.day, now.month, (now.weekday() + 1) % 7), fields
+        )
+    )
+    return minute and hour and month and ((day or weekday) if _uses_day_union(tokens) else (day and weekday))
 
 
 def cron_expr_to_launchd_calendar(cron_expr: str) -> dict | list[dict]:
-    """Chuyển biểu thức Cron 5 trường sang cấu trúc StartCalendarInterval của macOS launchd."""
-    m_tok, h_tok, dom_tok, mon_tok, dow_tok = validate_cron_expr(cron_expr).split()
-    minutes = _expand_cron_field(m_tok, 0, 59) or [0]
-    hours = _expand_cron_field(h_tok, 0, 23)
-    doms = _expand_cron_field(dom_tok, 1, 31)
-    months = _expand_cron_field(mon_tok, 1, 12)
-    dows = _expand_cron_field(dow_tok, 0, 7)
-    if dows:
-        dows = sorted({0 if d == 7 else d for d in dows})
+    """Sinh các mốc kích hoạt LaunchAgent cho biểu thức cron 5 trường."""
+    tokens, (minutes, hours, doms, months, dows) = _cron_fields(cron_expr)
 
     entries: list[dict] = [{}]
     for key, vals in (
-        ("Minute", minutes),
+        # A wildcard Minute is skipped by launchd on some macOS versions.
+        ("Minute", minutes if minutes is not None else range(60)),
         ("Hour", hours),
-        ("Day", doms),
         ("Month", months),
-        ("Weekday", dows),
     ):
         if vals is None:
             continue
         entries = [{**base, key: v} for base in entries for v in vals]
-        if len(entries) > 256:
-            entries = entries[:256]
-            break
+
+    # Vixie cron uses OR when neither day field begins with a wildcard.
+    if _uses_day_union(tokens):
+        if doms is not None and dows is not None:
+            days = [{"Day": day} for day in doms] + [{"Weekday": weekday} for weekday in dows]
+        else:
+            days = [{}]
+    else:
+        days = [
+            {**day, **weekday}
+            for day in ([{"Day": day} for day in doms] if doms is not None else [{}])
+            for weekday in ([{"Weekday": weekday} for weekday in dows] if dows is not None else [{}])
+        ]
+    entries = [{**base, **day} for base in entries for day in days]
 
     return entries[0] if len(entries) == 1 else entries
 
@@ -172,9 +204,18 @@ def build_launchd_plist_bytes(
         if cron_expr
         else {"Hour": int(hour), "Minute": int(minute)}
     )
+    program = ["/bin/bash", str(pdir / "run.sh"), subcmd]
+    if cron_expr:
+        tokens, (_, _, days, months, weekdays) = _cron_fields(cron_expr)
+        # launchd can ignore Month on weekday triggers and joins Day and Weekday with OR.
+        if weekdays is not None and (months is not None or (days is not None and not _uses_day_union(tokens))):
+            program = [
+                str(pdir / ".venv/bin/python"), "-m", "app.wakeup_schedule",
+                cron_expr, subcmd,
+            ]
     payload = {
         "Label": LAUNCHD_LABEL,
-        "ProgramArguments": ["/bin/bash", str(pdir / "run.sh"), subcmd],
+        "ProgramArguments": program,
         "WorkingDirectory": str(pdir),
         "EnvironmentVariables": {
             "HOME": str(hdir),
@@ -407,3 +448,12 @@ def get_wakeup_status(*, config_path: Path | None = None) -> dict:
         "log_path": str(LOG_FILE),
         "log_tail": log_tail,
     }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run a LaunchAgent invocation when its cron expression matches.")
+    parser.add_argument("cron_expr")
+    parser.add_argument("command", choices=("wakeup-run", "cycle"))
+    args = parser.parse_args()
+    if _cron_matches(args.cron_expr, datetime.now()):
+        os.execv("/bin/bash", ["/bin/bash", "./run.sh", args.command])

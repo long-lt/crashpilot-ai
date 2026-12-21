@@ -1,14 +1,17 @@
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+from datetime import datetime, timedelta, UTC
 import json
 from pathlib import Path
 import platform as py_platform
 import subprocess
+import threading
 from typing import Optional
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from ipaddress import ip_address
-from urllib.parse import urlsplit
+import re
+from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 from app.config import project_sources
 from app.config_files import editing_config
@@ -16,7 +19,9 @@ from app.config_files import editing_config
 from app.analyzer.source_mapper import build_diagnosis_report
 from app.constrained_runner.models import COMPLETED_RUN_STATUSES, FAILED_RUN_STATUSES, classify_run_status
 from app.db.database import get_db, init_db
-from app.db.models import IssueModel, ProjectModel
+from app.db.task_lifecycle import effective_task_ui_status, task_dispatch_blocked
+from app.db.repository import current_issues
+from app.db.models import IssueModel, ProjectModel, TaskModel
 
 
 DASHBOARD_FILE = Path(__file__).with_name("dashboard.html")
@@ -35,9 +40,11 @@ async def lifespan(_app: FastAPI):
         startup = os.environ.get("CRASHPILOT_STARTUP_CYCLE") == "1"
         delay = scheduler.interval if startup else int(os.environ.get("CRASHPILOT_SYNC_INITIAL_DELAY_MIN", scheduler.interval))
         scheduler.start(initial_delay_minutes=delay, startup=startup)
-    yield
-    if scheduler:
-        await scheduler.stop()
+    try:
+        yield
+    finally:
+        if scheduler:
+            await scheduler.stop()
 
 
 app = FastAPI(
@@ -94,6 +101,9 @@ async def sync_run_now(project_key: Optional[str] = None):
     return _queue_cycle(project_key)
 
 
+_active_retry_lock = threading.Lock()
+
+
 def _queue_cycle(project_key=None, cluster_id=None):
     from app.config import load_all_projects
 
@@ -103,16 +113,24 @@ def _queue_cycle(project_key=None, cluster_id=None):
             raise HTTPException(404, "Không tìm thấy dự án.")
         if not project.get("enabled", False):
             raise HTTPException(409, "Dự án đang tắt.")
-    if not scheduler or not scheduler.interval:
-        raise HTTPException(status_code=400, detail="Scheduler disabled (CRASHPILOT_SYNC_INTERVAL_MIN=0)")
-    queued = scheduler.trigger_now(project_key, cluster_id)
+    if not scheduler:
+        raise HTTPException(status_code=503, detail="Bộ xử lý đồng bộ chưa sẵn sàng.")
+    queued = not _active_retry_lock.locked() and scheduler.trigger_now(project_key, cluster_id)
     return {"queued": queued, "reason": None if queued else "already_running",
             "project_key": project_key, "cluster_id": cluster_id}
 
 
+def _issue_counts(db: Session) -> dict[str, int]:
+    rows = current_issues(db).with_entities(
+        IssueModel.project_key, func.count(IssueModel.issue_id)
+    ).group_by(IssueModel.project_key)
+    return dict(rows.all())
+
+
 @app.get("/api/projects")
 def list_projects(db: Session = Depends(get_db)):
-    projects = db.query(ProjectModel).options(selectinload(ProjectModel.issues)).all()
+    counts = _issue_counts(db)
+    projects = db.query(ProjectModel).all()
     return [
         {
             "key": p.key,
@@ -123,7 +141,7 @@ def list_projects(db: Session = Depends(get_db)):
             "platform": p.platform,
             "enabled": p.enabled,
             "last_synced_at": p.last_synced_at.isoformat() if p.last_synced_at else None,
-            "issue_count": len(p.issues),
+            "issue_count": counts.get(p.key, 0),
         }
         for p in projects
     ]
@@ -136,7 +154,7 @@ def list_issues(
     db: Session = Depends(get_db),
     platform: Optional[str] = Query(default=None),
 ):
-    query = db.query(IssueModel).options(selectinload(IssueModel.details))
+    query = current_issues(db).options(selectinload(IssueModel.details))
     if project_key:
         query = query.filter(IssueModel.project_key == project_key)
     if issue_type:
@@ -150,6 +168,9 @@ def list_issues(
             "issue_id": i.issue_id,
             "project_key": i.project_key,
             "firebase_project_id": i.firebase_project_id,
+            "firebase_app_id": i.firebase_app_id,
+            "provider_issue_id": i.provider_issue_id,
+            "identity_status": i.identity_status,
             "platform": i.platform,
             "title": i.title,
             "subtitle": i.subtitle,
@@ -201,6 +222,9 @@ def get_issue_detail(issue_id: str, db: Session = Depends(get_db), project_key: 
         "issue_id": issue.issue_id,
         "project_key": issue.project_key,
         "firebase_project_id": issue.firebase_project_id,
+        "firebase_app_id": issue.firebase_app_id,
+        "provider_issue_id": issue.provider_issue_id,
+        "identity_status": issue.identity_status,
         "platform": issue.platform,
         "title": issue.title,
         "subtitle": issue.subtitle,
@@ -285,17 +309,21 @@ def update_agent_settings_api(payload: dict = Body(...)):
 
 def _update_agent_settings(payload):
     from app.constrained_runner.agents import (
+        PIPELINE_ROUTES,
         PipelineAgentAssignment,
         detect_installed_agents,
         load_agent_settings,
         save_agent_settings,
+        sync_step_routing,
     )
 
     settings = load_agent_settings()
     valid_ids = set(settings.profiles.keys()) | {"none"}
 
     if "enable_agent_execution" in payload:
-        settings.enable_agent_execution = bool(payload["enable_agent_execution"])
+        if not isinstance(payload["enable_agent_execution"], bool):
+            raise HTTPException(status_code=422, detail="'enable_agent_execution' phải là boolean.")
+        settings.enable_agent_execution = payload["enable_agent_execution"]
     if "default_agent" in payload:
         da = str(payload["default_agent"])
         if da not in valid_ids:
@@ -308,10 +336,12 @@ def _update_agent_settings(payload):
                 raise HTTPException(status_code=400, detail=f"Agent không hợp lệ cho '{need}': {aid}")
             settings.routing[need] = aid
         # Đồng bộ ngược sang pipeline_steps để không bị lệch giữa 2 cấu trúc
-        for step_key in ("collect_group", "prepare_context", "agent_execution", "validate_deliver"):
-            for item in settings.pipeline_steps.get(step_key) or []:
-                if item.track and item.track in settings.routing:
-                    item.agent_id = settings.routing[item.track]
+        for step_key, routes in PIPELINE_ROUTES.items():
+            for i, item in enumerate(settings.pipeline_steps.get(step_key) or []):
+                route = step_key if len(routes) == 1 and i == 0 else item.track
+                if route and route in payload["routing"]:
+                    item.agent_id = settings.routing[route]
+        sync_step_routing(settings, PIPELINE_ROUTES)
     if "models" in payload and isinstance(payload["models"], dict):
         for agent_id, model_val in payload["models"].items():
             if agent_id in settings.profiles:
@@ -321,18 +351,17 @@ def _update_agent_settings(payload):
             if agent_id in settings.profiles and isinstance(pdata, dict):
                 if "model" in pdata:
                     settings.profiles[agent_id].model = str(pdata.get("model") or "").strip()
-                if "timeout_sec" in pdata and pdata["timeout_sec"]:
+                if pdata.get("timeout_sec"):
                     settings.profiles[agent_id].timeout_sec = max(30, int(pdata["timeout_sec"]))
     if "pipeline_steps" in payload and isinstance(payload["pipeline_steps"], dict):
-        allowed_steps = {"collect_group", "prepare_context", "agent_execution", "validate_deliver"}
         new_steps: dict[str, list[PipelineAgentAssignment]] = {}
         for step_key, items in payload["pipeline_steps"].items():
-            if step_key not in allowed_steps or not isinstance(items, list):
-                continue
+            if step_key not in PIPELINE_ROUTES or not isinstance(items, list):
+                raise HTTPException(status_code=422, detail=f"Bước hoặc danh sách phân công không hợp lệ: {step_key}")
             parsed: list[PipelineAgentAssignment] = []
             for item in items:
                 if not isinstance(item, dict):
-                    continue
+                    raise HTTPException(status_code=422, detail=f"Phân công không hợp lệ cho bước '{step_key}'.")
                 aid = str(item.get("agent_id") or "").strip()
                 if aid not in valid_ids:
                     raise HTTPException(status_code=400, detail=f"Agent không hợp lệ cho bước '{step_key}': {aid}")
@@ -349,16 +378,10 @@ def _update_agent_settings(payload):
             new_steps[step_key] = parsed
         if new_steps:
             settings.pipeline_steps.update(new_steps)
-            # Đồng bộ routing cho cả 4 bước pipeline (collect_group, prepare_context, agent_execution, validate_deliver)
-            for step_key in ("collect_group", "prepare_context", "agent_execution", "validate_deliver"):
-                items_for_step = settings.pipeline_steps.get(step_key)
-                if items_for_step is not None and step_key in ("collect_group", "prepare_context") and len(items_for_step) == 0:
-                    settings.routing[step_key] = "none"
-                for item in items_for_step or []:
-                    if item.track:
-                        settings.routing[item.track] = item.agent_id
-                    elif step_key in ("collect_group", "prepare_context"):
-                        settings.routing[step_key] = item.agent_id
+            try:
+                sync_step_routing(settings, new_steps, strict=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     saved_path = save_agent_settings(settings)
     return {
@@ -427,7 +450,7 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
     from app.config import inspect_git_repository, load_all_projects, resolve_crashlytics_backend
 
     projects = load_all_projects()
-    db_map = {p.key: p for p in db.query(ProjectModel).options(selectinload(ProjectModel.issues)).all()}
+    counts = _issue_counts(db)
     out = []
     for p in projects:
         repo = str(p.get("repository_path") or "")
@@ -435,7 +458,6 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
         repo_exists = git_info["repo_exists"]
         exec_cfg = p.get("execution") or {}
         file_src = next((s for s in (p.get("sources") or []) if s.get("type") == "file"), None)
-        db_proj = db_map.get(p["key"])
         out.append(
             {
                 "key": p["key"],
@@ -460,7 +482,7 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
                 "auto_merge": bool(exec_cfg.get("auto_merge", False)),
                 "base_branch": str(exec_cfg.get("base_branch") or git_info["default_base_branch"] or "main"),
                 "input_file_path": str(file_src.get("path") or "") if file_src else "",
-                "issue_count": len(db_proj.issues) if db_proj else 0,
+                "issue_count": counts.get(p["key"], 0),
             }
         )
     return out
@@ -468,11 +490,13 @@ def get_projects_settings_api(db: Session = Depends(get_db)):
 
 @app.post("/api/settings/projects")
 def upsert_project_settings_api(payload: dict = Body(...), db: Session = Depends(get_db)):
-    from app.config import load_all_projects, upsert_project_config
+    from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
     try:
         saved = upsert_project_config(payload)
+    except ProjectConfigValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -482,14 +506,13 @@ def upsert_project_settings_api(payload: dict = Body(...), db: Session = Depends
 
 @app.patch("/api/settings/projects/{project_key}")
 def patch_project_settings_api(project_key: str, payload: dict = Body(...), db: Session = Depends(get_db)):
-    from app.config import load_all_projects, toggle_project_enabled, upsert_project_config
+    from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
     try:
-        if set(payload.keys()) == {"enabled"}:
-            saved = toggle_project_enabled(project_key, bool(payload["enabled"]))
-        else:
-            saved = upsert_project_config({**payload, "key": project_key})
+        saved = upsert_project_config({**payload, "key": project_key}, existing_only=True)
+    except ProjectConfigValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -584,13 +607,16 @@ def delete_environment_rule_api(payload: dict = Body(...), db: Session = Depends
     kind = str(payload.get("kind") or "").strip()
     target = payload.get("target")
     if target is None:
-        target = payload.get("id") or payload.get("pattern") or payload.get("index")
+        target = next((payload[k] for k in ("id", "pattern", "index") if payload.get(k) is not None), None)
     if not kind or target is None:
         raise HTTPException(status_code=400, detail="Thiếu thông tin kind hoặc target để xóa luật.")
     try:
-        return delete_environment_rule(kind, target, db=sess, project_key=proj_key)
-    except Exception as exc:
+        result = delete_environment_rule(kind, target, db=sess, project_key=proj_key)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not result["deleted"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy luật trong phạm vi đã chọn.")
+    return result
 
 
 @app.get("/api/hardening/sampling")
@@ -658,7 +684,7 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
         s = str(value).replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt
     except Exception:
         return None
@@ -732,43 +758,74 @@ def _compute_pipeline_steps_state(latest_run: Optional[dict], has_clusters: bool
     ]
 
 
-def _build_trend_7d(issues: list[IssueModel], runs: list[dict], project_key: Optional[str] = None) -> list[dict]:
-    now = datetime.now(timezone.utc)
+def _build_trend_7d(
+    tasks: list[TaskModel], runs: list[dict], project_key: Optional[str] = None,
+    *, clusters: list[dict] | None = None,
+) -> list[dict]:
+    now = datetime.now(UTC)
     days = [(now - timedelta(days=i)).date() for i in range(6, -1, -1)]
     created_by_day = {d.isoformat(): 0 for d in days}
-    completed_by_day = {d.isoformat(): 0 for d in days}
+    completed_by_day = dict.fromkeys(created_by_day, 0)
 
-    for iss in issues:
-        if project_key and iss.project_key != project_key:
-            continue
-        dt = iss.created_at or iss.updated_at
-        if dt:
-            key = dt.date().isoformat()
-            if key in created_by_day:
-                created_by_day[key] += 1
+    def day(dt):
+        if isinstance(dt, str):
+            dt = _parse_iso_dt(dt)
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).date().isoformat()
 
-    seen_cluster_created: set[tuple[str, str]] = set()
-    for r in reversed(runs):
-        if project_key and r.get("project_key") != project_key:
+    created = {}
+    completed = {}
+
+    def task_key(project, cluster):
+        if project and cluster and (not project_key or project == project_key):
+            return project, cluster
+        return None
+
+    def keep_earliest(target, key, value):
+        stamp = day(value)
+        if key is not None and stamp is not None and (key not in target or stamp < target[key]):
+            target[key] = stamp
+
+    for task in tasks:
+        key = task_key(task.project_key, task.cluster_id)
+        keep_earliest(created, key, task.created_at)
+        if task.raw_status == "DONE":
+            keep_earliest(completed, key, task.manual_workflow_at)
+    durable_keys = set(created)
+    for cluster in clusters or []:
+        key = task_key(cluster.get("project_key"), cluster.get("cluster_id"))
+        if key is None or key in durable_keys:
             continue
-        dt = _parse_iso_dt(_run_timestamp(r))
-        if dt:
-            key = dt.date().isoformat()
-            cid_pair = (str(r.get("project_key") or ""), str(r.get("cluster_id") or r.get("run_id") or ""))
-            if cid_pair not in seen_cluster_created:
-                seen_cluster_created.add(cid_pair)
-                if key in created_by_day:
-                    created_by_day[key] += 1
-            if classify_run_status(_run_status(r)) == "completed" and key in completed_by_day:
-                completed_by_day[key] += 1
+        event_days = [day(event.get("collected_at")) for event in cluster.get("events", [])]
+        dates = [value for value in event_days if value is not None]
+        if dates:
+            earliest_day = min(dates)
+            if key not in created or earliest_day < created[key]:
+                created[key] = earliest_day
+        else:
+            keep_earliest(created, key, cluster.get("updated_at"))
+    for run in runs:
+        key = task_key(run.get("project_key"), run.get("cluster_id"))
+        if key is None:
+            continue
+        if key not in durable_keys:
+            keep_earliest(created, key, run.get("created_at") or _run_timestamp(run))
+        if not run.get("dry_run") and classify_run_status(_run_status(run)) == "completed":
+            keep_earliest(completed, key, _run_timestamp(run))
+
+    for stamp in created.values():
+        if stamp in created_by_day:
+            created_by_day[stamp] += 1
+    for stamp in completed.values():
+        if stamp in completed_by_day:
+            completed_by_day[stamp] += 1
 
     return [
-        {
-            "date": d.isoformat(),
-            "label": d.strftime("%b %d"),
-            "created": created_by_day[d.isoformat()],
-            "completed": completed_by_day[d.isoformat()],
-        }
+        {"date": d.isoformat(), "label": d.strftime("%b %d"),
+         "created": created_by_day[d.isoformat()], "completed": completed_by_day[d.isoformat()]}
         for d in days
     ]
 
@@ -792,6 +849,23 @@ def _project_sources_labels(proj_cfg: dict) -> list[str]:
     return labels or ["Crashlytics"]
 
 
+def _unique_created_prs(runs: list[dict]) -> list[dict]:
+    result = {}
+    for run in runs:  # newest first
+        if run.get("dry_run"):
+            continue
+        value = str(run.get("pr_url") or "").strip()
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or not parsed.path.strip("/"):
+                continue
+        except ValueError:
+            continue
+        key = (parsed.netloc.lower(), parsed.path.rstrip("/"))
+        result.setdefault(key, run)
+    return list(result.values())
+
+
 @app.get("/api/dashboard/overview")
 def get_dashboard_overview_api(
     project_key: Optional[str] = Query(default=None),
@@ -802,8 +876,8 @@ def get_dashboard_overview_api(
     from app.context_collector import EventBufferQueue
 
     cfg_projects = load_all_projects()
-    db_projects = {p.key: p for p in db.query(ProjectModel).options(selectinload(ProjectModel.issues)).all()}
-    issues = db.query(IssueModel).options(selectinload(IssueModel.details)).order_by(IssueModel.events_count.desc()).all()
+    db_projects = {p.key: p for p in db.query(ProjectModel).all()}
+    issues = current_issues(db).options(selectinload(IssueModel.details)).order_by(IssueModel.events_count.desc()).all()
     queued = EventBufferQueue().load()
     clusters = [c.model_dump(mode="json") for c in queued]
     runs = [r.model_dump(mode="json") for r in ConstrainedFourStepRunner().list_runs()]
@@ -820,46 +894,22 @@ def get_dashboard_overview_api(
         if cid and (pkey, cid) not in latest_run_by_cluster:
             latest_run_by_cluster[(pkey, cid)] = r
 
-    # Filter for Task Status Donut (optional project_key)
-    filtered_clusters = [c for c in clusters if not project_key or c.get("project_key") == project_key]
-    filtered_runs = [r for r in runs if not project_key or r.get("project_key") == project_key]
-
-    status_counts = {"completed": 0, "preview": 0, "running": 0, "pending": 0, "failed": 0}
-    seen_cids: set[tuple[str, str]] = set()
-    for c in filtered_clusters:
-        cid = c.get("cluster_id")
-        pkey = str(c.get("project_key") or "")
-        seen_cids.add((pkey, cid))
-        r = latest_run_by_cluster.get((pkey, cid))
-        if r:
-            status_counts[classify_run_status(_run_status(r))] += 1
-        else:
-            status_counts["pending"] += 1
-    # Runs whose cluster is no longer in buffer
-    for r in filtered_runs:
-        cid = r.get("cluster_id")
-        pkey = str(r.get("project_key") or "")
-        if cid and (pkey, cid) not in seen_cids:
-            seen_cids.add((pkey, cid))
-            status_counts[classify_run_status(_run_status(r))] += 1
-
-    # Global totals (across all projects)
-    all_status = {"completed": 0, "preview": 0, "running": 0, "pending": 0, "failed": 0}
-    all_seen: set[tuple[str, str]] = set()
-    for c in clusters:
-        cid = c.get("cluster_id")
-        pkey = str(c.get("project_key") or "")
-        all_seen.add((pkey, cid))
-        r = latest_run_by_cluster.get((pkey, cid))
-        all_status[classify_run_status(_run_status(r)) if r else "pending"] += 1
-    for r in runs:
-        cid = r.get("cluster_id")
-        pkey = str(r.get("project_key") or "")
-        if cid and (pkey, cid) not in all_seen:
-            all_seen.add((pkey, cid))
-            all_status[classify_run_status(_run_status(r))] += 1
-
-    prs_created = sum(1 for r in runs if r.get("pr_url"))
+    task_models = db.query(TaskModel).all()
+    stored_tasks = {(task.project_key, task.cluster_id): task for task in task_models}
+    relevant = set(stored_tasks) | set(latest_run_by_cluster) | {
+        (c["project_key"], c["cluster_id"]) for c in clusters if c.get("cluster_id")
+    }
+    configured_keys = {p["key"] for p in cfg_projects}
+    all_status = dict.fromkeys(("completed", "preview", "running", "pending", "failed", "inactive"), 0)
+    counts_by_project = {key: all_status.copy() for key in configured_keys}
+    for key in relevant:
+        if key[0] not in counts_by_project:
+            continue
+        status = effective_task_ui_status(stored_tasks.get(key), latest_run_by_cluster.get(key))
+        all_status[status] += 1
+        counts_by_project[key[0]][status] += 1
+    status_counts = counts_by_project.get(project_key, dict.fromkeys(all_status, 0)) if project_key else all_status
+    prs_created = len(_unique_created_prs([r for r in runs if r.get("project_key") in configured_keys]))
     total_tasks_all = sum(all_status.values())
     total_tasks_filtered = sum(status_counts.values())
 
@@ -869,38 +919,11 @@ def get_dashboard_overview_api(
     for p in cfg_projects:
         pkey = p["key"]
         db_p = db_projects.get(pkey)
-        p_clusters = [c for c in clusters if c.get("project_key") == pkey]
         p_runs = [r for r in runs if r.get("project_key") == pkey]
         p_issues = [i for i in issues if i.project_key == pkey]
-        p_seen = set()
-        p_completed = 0
-        p_running = 0
-        p_failed = 0
-        for c in p_clusters:
-            cid = c.get("cluster_id")
-            p_seen.add(cid)
-            r = latest_run_by_cluster.get((pkey, cid))
-            if r:
-                cls = classify_run_status(_run_status(r))
-                if cls == "completed":
-                    p_completed += 1
-                elif cls == "running":
-                    p_running += 1
-                elif cls == "failed":
-                    p_failed += 1
-        for r in p_runs:
-            cid = r.get("cluster_id")
-            if cid and cid not in p_seen:
-                p_seen.add(cid)
-                cls = classify_run_status(_run_status(r))
-                if cls == "completed":
-                    p_completed += 1
-                elif cls == "running":
-                    p_running += 1
-                elif cls == "failed":
-                    p_failed += 1
-
-        p_total = len(p_seen)
+        p_counts = counts_by_project[pkey]
+        p_completed, p_running, p_failed = (p_counts[k] for k in ("completed", "running", "failed"))
+        p_total = sum(p_counts.values())
         progress_pct = round((p_completed / p_total) * 100) if p_total > 0 else 0
         repo = str(p.get("repository_path") or "")
         git_info = inspect_git_repository(repo)
@@ -943,7 +966,7 @@ def get_dashboard_overview_api(
                 "issues_count": len(p_issues),
                 "completed_count": p_completed,
                 "failed_count": p_failed,
-                "prs_count": sum(1 for r in p_runs if r.get("pr_url")),
+                "prs_count": len(_unique_created_prs(p_runs)),
                 "progress_pct": progress_pct,
                 "status": p_status,
                 "last_cycle_at": last_cycle,
@@ -959,7 +982,7 @@ def get_dashboard_overview_api(
         pkey = r.get("project_key") or ""
         pname = name_map.get(pkey, pkey)
         ts = _run_timestamp(r)
-        if r.get("pr_url"):
+        if _unique_created_prs([r]):
             activity.append(
                 {
                     "kind": "pr",
@@ -992,12 +1015,15 @@ def get_dashboard_overview_api(
         )
     activity.sort(key=lambda x: x.get("timestamp") or "", reverse=True)
 
-    # Failed / Blocked tasks (real)
+    # Failed / Blocked tasks (real — chỉ tính các dự án đang bật nếu có cấu hình)
+    enabled_project_keys = {p["key"] for p in cfg_projects if p.get("enabled", True)}
     failed_tasks = []
     for r in latest_run_by_cluster.values():
         r_st = _run_status(r)
         if classify_run_status(r_st) == "failed":
             pkey = r.get("project_key") or ""
+            if enabled_project_keys and pkey and pkey not in enabled_project_keys:
+                continue
             failed_tasks.append(
                 {
                     "run_id": r.get("run_id"),
@@ -1031,7 +1057,12 @@ def get_dashboard_overview_api(
         "processing_flow": _compute_pipeline_steps_state(runs[0] if runs else None, len(clusters) > 0),
         "projects_overview": projects_overview,
         "recent_activity": activity[:6],
-        "trend_7d": _build_trend_7d(issues, runs, project_key=project_key),
+        "trend_7d": _build_trend_7d(
+            [t for t in task_models if t.project_key in configured_keys],
+            [r for r in runs if r.get("project_key") in configured_keys],
+            project_key=project_key,
+            clusters=[c for c in clusters if c.get("project_key") in configured_keys],
+        ),
         "failed_tasks": failed_tasks[:8],
         "workers": {
             "running": len(active_runs) + (1 if sync_info.get("running") else 0),
@@ -1067,7 +1098,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     db_proj = db.query(ProjectModel).filter(ProjectModel.key == project_key).first()
     issues = (
-        db.query(IssueModel).options(selectinload(IssueModel.details))
+        current_issues(db).options(selectinload(IssueModel.details))
         .filter(IssueModel.project_key == project_key)
         .order_by(IssueModel.events_count.desc())
         .all()
@@ -1137,7 +1168,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     # Sắp xếp Task Queue theo mức ưu tiên (High -> Medium -> Low) và điểm tác động
     prio_rank = {"high": 0, "medium": 1, "low": 2}
-    status_rank = {"running": 0, "failed": 1, "pending": 2, "preview": 3, "completed": 4, "skipped": 5}
+    status_rank = {"running": 0, "failed": 1, "pending": 2, "preview": 3, "completed": 4, "skipped": 5, "inactive": 5}
     task_queue = sorted(
         recent_tasks,
         key=lambda item: (
@@ -1172,7 +1203,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         or (db_proj.last_synced_at if db_proj else None)
     )
     if last_scan_dt and last_scan_dt.tzinfo is None:
-        last_scan_dt = last_scan_dt.replace(tzinfo=timezone.utc)
+        last_scan_dt = last_scan_dt.replace(tzinfo=UTC)
     interval_min = int(proj_cfg.get("scan_interval_minutes") or 60)
     next_scan_iso: Optional[str] = None
     if bool(proj_cfg.get("enabled", True)):
@@ -1183,12 +1214,12 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     last_orch_candidates = [
         *(
-            [last_disc.created_at.replace(tzinfo=timezone.utc) if last_disc.created_at.tzinfo is None else last_disc.created_at]
+            [last_disc.created_at.replace(tzinfo=UTC) if last_disc.created_at.tzinfo is None else last_disc.created_at]
             if last_disc and last_disc.created_at
             else []
         ),
         *[
-            t.last_orchestrated_at.replace(tzinfo=timezone.utc) if t.last_orchestrated_at.tzinfo is None else t.last_orchestrated_at
+            t.last_orchestrated_at.replace(tzinfo=UTC) if t.last_orchestrated_at.tzinfo is None else t.last_orchestrated_at
             for t in task_models
             if t.last_orchestrated_at
         ],
@@ -1197,7 +1228,12 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
     events_collected_total = sum(int(c.get("event_count") or len(c.get("events") or [])) for c in clusters)
     sources_labels = _project_sources_labels(proj_cfg)
 
+    last_sync = db_proj.last_synced_at if db_proj else None
+    if last_sync and last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=UTC)
     discovery_status = {
+        "status": last_disc.status if last_disc else None,
+        "last_synced_at": last_sync.isoformat() if last_sync else None,
         "last_scan": last_scan_dt.isoformat() if last_scan_dt else None,
         "next_scan": next_scan_iso,
         "scan_interval_minutes": interval_min,
@@ -1211,14 +1247,10 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
     }
 
     # --- Verifications Center (Giai đoạn 4) ---
-    prs = []
-    seen_pr_cids: set[str] = set()
+    prs = _unique_created_prs(runs)
     verif_rows: list[dict] = []
     for r in runs:
         cid = str(r.get("cluster_id") or r.get("run_id") or "")
-        if (r.get("pr_url") or r.get("status_group") in {"completed", "preview"}) and cid not in seen_pr_cids:
-            seen_pr_cids.add(cid)
-            prs.append(r)
         vm = r["verification"]
         t_obj = task_by_cluster.get(str(r.get("cluster_id") or ""))
         verif_rows.append(
@@ -1271,7 +1303,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         task_by_cluster={cid: t.task_id for cid, t in task_by_cluster.items()},
         task_by_run=task_id_by_run,
     )
-    active_rules = load_environment_rules().model_dump(mode="json", exclude_none=True)
+    active_rules = load_environment_rules().entries_at(project_key).model_dump(mode="json", exclude_none=True)
     rule_history = list_rule_change_history(db, project_key=project_key, limit=30)
     review_items: list[dict] = []
     for r in prs:
@@ -1418,7 +1450,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
             "auto_merge": bool(exec_cfg.get("auto_merge", False)),
             "max_clusters_per_cycle": int(exec_cfg.get("max_clusters_per_cycle") or 3),
             "max_retries": int(exec_cfg.get("max_retries") if exec_cfg.get("max_retries") is not None else 1),
-            "protected_branches": list(exec_cfg.get("protected_branches") or ["main", "master", "production"]),
+            "protected_branches": list(exec_cfg.get("protected_branches", ["main", "master", "production"])),
             "runtime_verifier": {
                 "enabled": bool(rv_cfg.get("enabled", False)),
                 "mode": str(rv_cfg.get("mode") or ("flutter_mobile" if proj_cfg.get("platform") == "flutter" else "web_cdp")),
@@ -1441,7 +1473,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         "discovery_status": discovery_status,
         "task_queue": task_queue,
         "execution_pipeline": _compute_pipeline_steps_state(runs[0] if runs else None, len(clusters) > 0),
-        "progress_7d": _build_trend_7d(issues, runs, project_key=project_key),
+        "progress_7d": _build_trend_7d(task_models, runs, project_key=project_key, clusters=clusters),
         "recent_tasks": recent_tasks,
         "verifications": verifications_center,
         "hardening": hardening_center,
@@ -1472,12 +1504,11 @@ def get_project_detail_overview_api(project_key: str, db: Session = Depends(get_
 
 
 @app.post("/api/projects/{project_key}/discover")
-def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
-    """Chạy chu trình Discovery & Task Planning (Giai đoạn 1 + 2): thu thập ngữ cảnh & cập nhật Task Queue."""
-    from app.config import load_all_projects, project_sources
-    from app.constrained_runner import ConstrainedFourStepRunner
-    from app.orchestrator import _load_scan_state, _save_scan_state, build_collector_from_projects
-    from app.db.task_lifecycle import sync_tasks_for_project
+async def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
+    """Scan the selected project with the same freshness rules as scheduled discovery."""
+    from app.config import load_all_projects
+    from app.db.models import TaskModel
+    from app.orchestrator import run_autopilot_cycle
 
     proj = next((p for p in load_all_projects() if p["key"] == project_key), None)
     if not proj:
@@ -1485,31 +1516,16 @@ def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
     if not proj.get("enabled", True):
         raise HTTPException(status_code=409, detail="Dự án đang tắt.")
 
-    manager, _ = build_collector_from_projects([proj])
-    collection = manager.collect_all(project_key=project_key)
-    runs = [r.model_dump(mode="json") for r in ConstrainedFourStepRunner().list_runs() if r.project_key == project_key]
-    cls_dicts = [c.model_dump(mode="json") for c in collection.clusters]
-    src_names = [str(s.get("type") or "") for s in project_sources(proj)]
-    tasks = sync_tasks_for_project(
-        db,
-        project_key,
-        cls_dicts,
-        runs,
-        record_discovery=True,
-        events_collected=collection.total_events,
-        sources_labels=src_names,
-    )
-    scan_state_path = Path("data/context_queue/scan_state.json")
-    st = _load_scan_state(scan_state_path)
-    st[project_key] = datetime.now(timezone.utc).isoformat()
-    _save_scan_state(scan_state_path, st)
-
+    result = await run_autopilot_cycle(project_key=project_key, discovery_only=True, db_session=db)
+    collection = result.collection
+    task_count = db.query(TaskModel).filter_by(project_key=project_key).count()
     return {
         "discovered": True,
         "project_key": project_key,
         "events_collected": collection.total_events,
         "clusters_detected": len(collection.clusters),
-        "tasks_count": len(tasks),
+        "tasks_count": task_count,
+        "sync_failed": bool((result.sync_results or {}).get("errors")),
     }
 
 
@@ -1593,9 +1609,11 @@ def update_task_api(task_ref: str, payload: dict = Body(default_factory=dict), d
         }
         task.status = wf_to_internal[wf]
         task.raw_status = wf
+        task.manual_workflow_at = datetime.now(UTC)
     elif "status" in payload and payload["status"] in ("ready", "skipped"):
         task.status = payload["status"]
         task.raw_status = payload["status"].upper()
+        task.manual_workflow_at = datetime.now(UTC)
     db.commit()
     db.refresh(task)
     return {"saved": True, "task": serialize_task(task)}
@@ -1623,10 +1641,14 @@ async def retry_task_from_step_api(
     if not task:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy Task '{task_ref}'")
 
+    if task_dispatch_blocked(task):
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
     pkey = task.project_key
     proj = next((p for p in load_all_projects() if p["key"] == pkey), None)
     if not proj:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án '{pkey}'.")
+    if not proj.get("enabled", False):
+        raise HTTPException(409, "Dự án đang tắt.")
     repo_path = str(proj.get("repository_path") or "").strip()
     if not repo_path or not Path(repo_path).expanduser().is_dir():
         raise HTTPException(
@@ -1636,74 +1658,52 @@ async def retry_task_from_step_api(
 
     runner = ConstrainedFourStepRunner()
     req_run_id = str(payload.get("run_id") or task.latest_run_id or "").strip()
-    latest_run_dict: Optional[dict] = None
-    if req_run_id:
-        rfile = Path("data/runs") / req_run_id / "report.json"
-        if rfile.is_file():
-            latest_run_dict = json.loads(rfile.read_text(encoding="utf-8"))
-    failure = extract_failure_info(latest_run_dict)
-    from_step = int(payload.get("from_step") or (failure["resume_step"] if failure else 1))
-    from app.context_collector.base import EventCluster
+    if req_run_id and (Path(req_run_id).name != req_run_id or req_run_id in {".", ".."}):
+        raise HTTPException(400, "Mã lượt chạy không hợp lệ.")
+    run_dir = runner.runs_dir / req_run_id if req_run_id else None
+    latest_run_dict = None
+    if run_dir is not None:
+        from app.constrained_runner.models import PipelineRunReport
 
-    run_dir = Path("data/runs") / req_run_id if req_run_id else None
-    can_resume = bool(
-        req_run_id
-        and from_step >= 3
-        and run_dir is not None
-        and (run_dir / "brief.md").is_file()
-        and (
-            (run_dir / "worktree").is_dir()
-            or (run_dir / "verified.patch").is_file()
-            or bool((latest_run_dict or {}).get("branch_name"))
-        )
-    )
-
-    cluster = EventBufferQueue().get_cluster(task.cluster_id)
-    if cluster is None and run_dir is not None and (run_dir / "cluster_events.json").is_file():
         try:
-            cluster = EventCluster.model_validate_json((run_dir / "cluster_events.json").read_text(encoding="utf-8"))
-        except Exception:
-            cluster = None
+            previous = PipelineRunReport.model_validate_json((run_dir / "report.json").read_bytes())
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "Thiếu báo cáo hợp lệ. Hãy quét lại tác vụ.") from exc
+        if (previous.run_id != req_run_id or previous.project_key != pkey
+                or previous.cluster_id != task.cluster_id or previous.task_id not in (None, task.task_id)):
+            raise HTTPException(409, "Lượt chạy không thuộc tác vụ này.")
+        latest_run_dict = previous.model_dump(mode="json")
+    failure = extract_failure_info(latest_run_dict)
+    try:
+        from_step = int(payload.get("from_step") or (failure["resume_step"] if failure else 1))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "Bước chạy không hợp lệ.") from exc
+    if from_step not in {1, 2, 3, 4}:
+        raise HTTPException(400, "Bước chạy không hợp lệ.")
+    queue = EventBufferQueue()
+    can_resume = bool(run_dir and from_step >= 3 and (run_dir / "brief.md").is_file()
+                      and latest_run_dict.get("branch_name"))
+    cluster = queue.retry_cluster(pkey, task.cluster_id, run_dir if can_resume else None)
     if cluster is None:
-        cluster = EventCluster(
-            cluster_id=task.cluster_id or f"cls_{task.task_id}",
-            project_key=pkey,
-            events=[],
-            title=task.title or task.task_id,
-        )
+        raise HTTPException(409, "Không đủ ngữ cảnh để chạy lại. Hãy quét lại tác vụ.")
 
     if not can_resume:
-        task.status = "reopened"
-        task.raw_status = "REOPENED"
-        db.commit()
         res = _queue_cycle(pkey, cluster.cluster_id)
+        if res["queued"]:
+            task.status = "reopened"
+            task.raw_status = "REOPENED"
+            db.commit()
         return {**res, "resumed": False, "from_step": 1, "run_id": req_run_id}
 
-    from app.constrained_runner.models import RuntimeVerifierConfig
+    constraint = ConstraintConfig.from_project_config(proj, repository_path=repo_path)
 
-    exec_cfg = proj.get("execution") or {}
-    rv_raw = exec_cfg.get("runtime_verifier")
-    runtime_verifier = RuntimeVerifierConfig.model_validate(rv_raw) if isinstance(rv_raw, dict) else None
-    constraint = ConstraintConfig(
-        repository_path=repo_path,
-        base_branch=str(exec_cfg.get("base_branch") or "main"),
-        dry_run=bool(exec_cfg.get("dry_run", True)),
-        **{key: exec_cfg[key] for key in ("protected_branches", "forbidden_path_patterns") if key in exec_cfg},
-        mechanical_checks=exec_cfg.get("mechanical_checks") or [],
-        verify_commands=exec_cfg.get("verify_commands") or [],
-        runtime_verifier=runtime_verifier,
-        executor_command=exec_cfg.get("executor_command"),
-        verifier_command=exec_cfg.get("verifier_command"),
-        max_retries=int(exec_cfg.get("max_retries", 1)),
-        auto_create_pr=bool(exec_cfg.get("auto_create_pr", False)),
-        auto_merge=bool(exec_cfg.get("auto_merge", False)),
-    )
-
-    task.status = "verifying" if from_step == 4 else "running"
-    task.raw_status = "IN_REVIEW" if from_step == 4 else "IN_PROGRESS"
-    db.commit()
-
-    tid = task.task_id
+    if previous.repository_path != repo_path or previous.dry_run != constraint.dry_run:
+        raise HTTPException(409, "Đường dẫn dự án hoặc chế độ chạy đã đổi. Hãy chạy lại từ Bước 1.")
+    if (scheduler and scheduler.running) or not _active_retry_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Đang có tác vụ khác chạy, chỉ chạy duy nhất 1 tác vụ tại một thời điểm.",
+        )
 
     def _bg_resume():
         try:
@@ -1717,8 +1717,20 @@ async def retry_task_from_step_api(
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Resume failed for %s at step %s", tid, from_step)
+        finally:
+            _active_retry_lock.release()
 
-    threading.Thread(target=_bg_resume, daemon=True, name=f"resume-{tid}").start()
+    try:
+        task.status = "verifying" if from_step == 4 else "running"
+        task.raw_status = "IN_REVIEW" if from_step == 4 else "IN_PROGRESS"
+        task.manual_workflow_at = None
+        db.commit()
+
+        tid = task.task_id
+        threading.Thread(target=_bg_resume, daemon=True, name=f"resume-{tid}").start()
+    except Exception:
+        _active_retry_lock.release()
+        raise
     return {
         "queued": True,
         "resumed": True,
@@ -1760,14 +1772,10 @@ async def execute_filtered_tasks_api(
         .filter(TaskModel.project_key == project_key, TaskModel.cluster_id.in_(valid_ids))
         .all()
     )
-    changed = False
-    for task in tasks:
-        if task.status == "skipped":
-            task.status = "ready"
-            task.raw_status = "READY"
-            changed = True
-    if changed:
-        db.commit()
+    blocked = {task.cluster_id for task in tasks if task_dispatch_blocked(task)}
+    valid_ids = [cid for cid in valid_ids if cid not in blocked]
+    if not valid_ids:
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
 
     res = _queue_cycle(project_key, ",".join(valid_ids))
     return {**res, "cluster_ids": valid_ids, "count": len(valid_ids)}
@@ -1791,10 +1799,10 @@ async def execute_task_api(
     cluster = EventBufferQueue().get_cluster(cid)
     if cluster is None:
         raise HTTPException(status_code=404, detail="Tác vụ không còn trong hàng đợi ngữ cảnh.")
-    if task and task.status == "skipped":
-        task.status = "ready"
-        task.raw_status = "READY"
-        db.commit()
+    if pkey and pkey != cluster.project_key:
+        raise HTTPException(404, "Tác vụ không thuộc dự án này.")
+    if task_dispatch_blocked(task):
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
     return _queue_cycle(pkey or cluster.project_key, cluster.cluster_id)
 
 
@@ -1813,6 +1821,24 @@ def get_run_diff_and_brief_api(run_id: str):
     brief_path = art_dir / "brief.md"
     brief_md = brief_path.read_text(encoding="utf-8", errors="replace")[:60_000] if brief_path.is_file() else ""
     return {**diff_info, "brief_markdown": brief_md}
+
+
+@app.get("/api/runs/{run_id}/live-log")
+def get_run_live_log_api(run_id: str, tail_chars: int = Query(default=40000, ge=1000, le=200000)):
+    runs_root = Path("data/runs").resolve()
+    art_dir = (runs_root / run_id).resolve()
+    if not art_dir.is_relative_to(runs_root) or not art_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy Run '{run_id}'")
+    log_file = art_dir / "live.log"
+    if not log_file.is_file():
+        return {"run_id": run_id, "exists": False, "log_text": "", "bytes": 0}
+    raw = log_file.read_text(encoding="utf-8", errors="replace")
+    return {
+        "run_id": run_id,
+        "exists": True,
+        "log_text": raw[-tail_chars:],
+        "bytes": log_file.stat().st_size,
+    }
 
 
 @app.get("/api/projects/{project_key}/verifications")
@@ -1876,12 +1902,17 @@ def pick_local_path_api(payload: dict = Body(default={})):
 
 
 @app.post("/api/runs/{cluster_id}/retry")
-async def retry_cluster_run_api(cluster_id: str):
+async def retry_cluster_run_api(cluster_id: str, db: Session = Depends(get_db)):
     from app.context_collector import EventBufferQueue
 
     cluster = EventBufferQueue().get_cluster(cluster_id)
     if cluster is None:
         raise HTTPException(404, "Tác vụ không còn trong hàng đợi.")
+    from app.db.models import TaskModel
+
+    task = db.query(TaskModel).filter_by(project_key=cluster.project_key, cluster_id=cluster.cluster_id).first()
+    if task_dispatch_blocked(task):
+        raise HTTPException(409, "Hãy mở lại tác vụ trước khi chạy.")
     return _queue_cycle(cluster.project_key, cluster.cluster_id)
 
 

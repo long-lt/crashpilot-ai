@@ -1,12 +1,12 @@
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from enum import Enum
 from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class EventCategory(str, Enum):
@@ -60,6 +60,7 @@ class EventCluster(BaseModel):
     project_key: str
     title: str
     total_impact: int = 0
+    total_users: int = 0  # Lower bound across issues; never sum overlapping populations.
     event_count: int = 0
     sources: list[str] = Field(default_factory=list)
     blame_file: Optional[str] = None
