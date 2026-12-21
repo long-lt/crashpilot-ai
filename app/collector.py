@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Optional
 
@@ -32,16 +32,16 @@ async def sync_crashlytics(
     fetch_details_limit: int = 5,
     headless: bool = True,
     projects_file: str | None = None,
+    *,
+    project_keys: set[str] | None = None,
 ) -> dict:
     """Sync Firebase crashes into the local database."""
     init_db()
     settings = Settings()
     all_projects = load_projects(projects_file)
 
-    if project_key:
-        projects = [p for p in all_projects if p["key"] == project_key]
-    else:
-        projects = all_projects
+    scope = {project_key} if project_key else project_keys
+    projects = [p for p in all_projects if scope is None or p["key"] in scope]
 
     projects = [p for p in projects if any(
         s.get("type", "").lower() == "crashlytics" for s in project_sources(p)
@@ -85,28 +85,32 @@ async def sync_crashlytics(
 
     browser_projects = grouped["browser"]
     browser = FirebaseBrowser(settings.browser_profile, headless=headless)
-    page = await browser.start()
-    extractor = CrashlyticsExtractor(page)
-
-    seen_urls: set[str] = set()
     try:
+        try:
+            page = await browser.start()
+        except Exception as exc:
+            results["errors"].extend({"project": p["key"], "error": str(exc)} for p in browser_projects)
+            return results
+        extractor = CrashlyticsExtractor(page)
         for project in browser_projects:
             p_key = project["key"]
             try:
                 p_id = project["firebase_project_id"]
                 target_urls = get_project_console_urls(project)
                 if not target_urls:
-                    continue
+                    raise ValueError("Missing Crashlytics console URL.")
+                seen_urls: set[str] = set()
+                project_failed = False
                 for platform, url in target_urls:
                     if url in seen_urls:
-                        print(f"\nSkipping '{p_key}' ({platform}): same console_url as a previous target.")
+                        print(f"\nSkipping '{p_key}' ({platform}): duplicate console_url.")
                         continue
                     seen_urls.add(url)
 
-                    print(f"\n==========================================")
+                    print("\n==========================================")
                     print(f"Syncing Project: {project['name']} [{p_id}] ({p_key} / {platform})")
                     print(f"URL: {url}")
-                    print(f"==========================================")
+                    print("==========================================")
 
                     await page.goto(url, wait_until="domcontentloaded")
                     await page.wait_for_timeout(4000)
@@ -118,16 +122,17 @@ async def sync_crashlytics(
                         )
                         print(f"ERROR: {msg}")
                         results["errors"].append({"project": p_key, "error": msg})
+                        project_failed = True
                         continue
 
                     ready = await extractor.wait_for_crashlytics_ready(timeout_ms=25000)
                     if not ready:
-                        print("Warning: Crashlytics dashboard took too long or table not detected.")
+                        raise TimeoutError("Crashlytics dashboard did not show an issue table or empty state.")
 
                     list_page_url = page.url
                     snap_dir = Path("data/snapshots")
                     snap_dir.mkdir(parents=True, exist_ok=True)
-                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
                     shot_file = snap_dir / f"sync-{p_key}-{platform}-{stamp}.png"
                     await page.screenshot(path=str(shot_file), full_page=True)
                     print(f"Snapshot saved: {shot_file}")
@@ -190,6 +195,8 @@ async def sync_crashlytics(
                         finally:
                             db.close()
 
+                if project_failed:
+                    continue
                 db = SessionLocal()
                 try:
                     update_project_sync_time(db, p_key)
@@ -211,14 +218,6 @@ def _sync_api(projects: list[dict], fetch_details_limit: int) -> dict:
     from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
     results = {"synced_projects": 0, "total_issues_found": 0, "details_extracted": 0, "errors": []}
-    projects = [
-        project for project in projects
-        if project.get("firebase_project_id") or project.get("firebase_app_ids")
-        or get_project_console_urls(project)
-    ]
-    if not projects:
-        return results
-
     try:
         session = CrashlyticsClient.authorize()
     except DefaultCredentialsError:
@@ -272,14 +271,6 @@ def _sync_api(projects: list[dict], fetch_details_limit: int) -> dict:
 
 def _sync_firebase_cli(projects: list[dict], fetch_details_limit: int) -> dict:
     results = {"synced_projects": 0, "total_issues_found": 0, "details_extracted": 0, "errors": []}
-    projects = [
-        project for project in projects
-        if project.get("firebase_project_id") or project.get("firebase_app_ids")
-        or get_project_console_urls(project)
-    ]
-    if not projects:
-        return results
-
     try:
         client = FirebaseCliClient()
         client.start()
@@ -291,6 +282,8 @@ def _sync_firebase_cli(projects: list[dict], fetch_details_limit: int) -> dict:
         for project in projects:
             project_key = project["key"]
             try:
+                # A timed-out request closes the client. Start a fresh session for the next project.
+                client.start()
                 if not project.get("firebase_project_id"):
                     raise ValueError("Missing firebase_project_id in the project configuration.")
                 app_ids = client.app_ids(project)

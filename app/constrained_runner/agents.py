@@ -3,7 +3,7 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Optional
 import yaml
@@ -376,7 +376,7 @@ def probe_cli_agent(
 ) -> dict:
     """Chạy kiểm tra thực tế (live health probe) xem CLI Agent và model đã chọn có phản hồi tốt không."""
     resolved = shutil.which(profile.binary)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     chosen_model = (model_override if model_override is not None else profile.model).strip()
     if not resolved:
         info = {

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Optional
 from sqlalchemy.orm import Session
 
@@ -8,7 +8,7 @@ from app.models.issue import CrashDetail, CrashIssue
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def sync_projects(db: Session, projects_config: list[dict]) -> None:

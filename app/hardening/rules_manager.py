@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Optional
 import re
@@ -72,6 +72,11 @@ class CustomAuditRule(BaseModel):
         return _validate_regex(value)
 
 
+class ProjectRepositoryRules(BaseModel):
+    forbidden_path_patterns: list[str] = Field(default_factory=list)
+    extra_mechanical_checks: list[list[str]] = Field(default_factory=list)
+
+
 class EnvironmentRules(BaseModel):
     forbidden_path_patterns: list[str] = Field(
         default_factory=lambda: [
@@ -88,6 +93,19 @@ class EnvironmentRules(BaseModel):
     forbidden_diff_patterns: list[DiffRule] = Field(default_factory=list)
     custom_audit_rules: list[CustomAuditRule] = Field(default_factory=list)
     extra_mechanical_checks: list[list[str]] = Field(default_factory=list)
+    project_rules: dict[str, ProjectRepositoryRules] = Field(default_factory=dict)
+
+    def repository_rules_for(self, project_key: str | None) -> ProjectRepositoryRules:
+        scoped = self.project_rules.get(project_key) if project_key else None
+        return ProjectRepositoryRules(
+            forbidden_path_patterns=list(dict.fromkeys([
+                *self.forbidden_path_patterns, *(scoped.forbidden_path_patterns if scoped else []),
+            ])),
+            extra_mechanical_checks=[
+                *self.extra_mechanical_checks,
+                *(c for c in scoped.extra_mechanical_checks if c not in self.extra_mechanical_checks),
+            ] if scoped else self.extra_mechanical_checks,
+        )
 
 
 def load_environment_rules(path: Path | str | None = None) -> EnvironmentRules:
@@ -146,7 +164,7 @@ def record_rule_change(
         before_yaml=before_yaml,
         after_yaml=after_yaml,
         rolled_back=False,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     db.add(entry)
     db.commit()
@@ -263,8 +281,9 @@ def add_forbidden_path_pattern(
     with editing_config(cfg_path):
         before_yaml = read_rules_yaml_text(cfg_path)
         rules = load_environment_rules(cfg_path)
-        if clean not in rules.forbidden_path_patterns:
-            rules.forbidden_path_patterns.append(clean)
+        scope = rules.project_rules.setdefault(project_key, ProjectRepositoryRules()) if project_key else rules
+        if clean not in scope.forbidden_path_patterns:
+            scope.forbidden_path_patterns.append(clean)
         saved = save_environment_rules(rules, cfg_path)
         after_yaml = read_rules_yaml_text(cfg_path)
     change_id = record_rule_change(
@@ -308,8 +327,9 @@ def add_extra_mechanical_check(
     with editing_config(cfg_path):
         before_yaml = read_rules_yaml_text(cfg_path)
         rules = load_environment_rules(cfg_path)
-        if tokens not in rules.extra_mechanical_checks:
-            rules.extra_mechanical_checks.append(tokens)
+        scope = rules.project_rules.setdefault(project_key, ProjectRepositoryRules()) if project_key else rules
+        if tokens not in scope.extra_mechanical_checks:
+            scope.extra_mechanical_checks.append(tokens)
         saved = save_environment_rules(rules, cfg_path)
         after_yaml = read_rules_yaml_text(cfg_path)
     cmd_str = " ".join(tokens)
@@ -348,36 +368,43 @@ def delete_environment_rule(
     with editing_config(cfg_path):
         before_yaml = read_rules_yaml_text(cfg_path)
         rules = load_environment_rules(cfg_path)
+        scope = rules.project_rules.get(project_key, ProjectRepositoryRules()) if project_key else rules
         k = (kind or "").strip().lower()
         if k in ("audit_rule", "custom_audit_rules"):
             before = len(rules.custom_audit_rules)
-            rules.custom_audit_rules = [r for r in rules.custom_audit_rules if r.id != str(target)]
+            rules.custom_audit_rules = [
+                r for r in rules.custom_audit_rules if (r.id, r.project_key) != (str(target), project_key)
+            ]
             removed = len(rules.custom_audit_rules) < before
         elif k in ("diff_rule", "forbidden_diff_patterns"):
             before = len(rules.forbidden_diff_patterns)
-            rules.forbidden_diff_patterns = [r for r in rules.forbidden_diff_patterns if r.id != str(target)]
+            rules.forbidden_diff_patterns = [
+                r for r in rules.forbidden_diff_patterns if (r.id, r.project_key) != (str(target), project_key)
+            ]
             removed = len(rules.forbidden_diff_patterns) < before
         elif k in ("forbidden_path", "forbidden_path_patterns"):
-            before = len(rules.forbidden_path_patterns)
-            rules.forbidden_path_patterns = [p for p in rules.forbidden_path_patterns if p != str(target)]
-            removed = len(rules.forbidden_path_patterns) < before
+            before = len(scope.forbidden_path_patterns)
+            scope.forbidden_path_patterns = [p for p in scope.forbidden_path_patterns if p != str(target)]
+            removed = len(scope.forbidden_path_patterns) < before
         elif k in ("extra_check", "extra_mechanical_checks"):
             removed = False
             if isinstance(target, int) or str(target).isdigit():
                 idx = int(target)
-                if 0 <= idx < len(rules.extra_mechanical_checks):
-                    rules.extra_mechanical_checks.pop(idx)
+                if 0 <= idx < len(scope.extra_mechanical_checks):
+                    scope.extra_mechanical_checks.pop(idx)
                     removed = True
             else:
                 target_str = str(target).strip()
-                before = len(rules.extra_mechanical_checks)
-                rules.extra_mechanical_checks = [
-                    c for c in rules.extra_mechanical_checks if " ".join(c) != target_str
+                before = len(scope.extra_mechanical_checks)
+                scope.extra_mechanical_checks = [
+                    c for c in scope.extra_mechanical_checks if " ".join(c) != target_str
                 ]
-                removed = len(rules.extra_mechanical_checks) < before
+                removed = len(scope.extra_mechanical_checks) < before
         else:
             raise ValueError(f"Loại luật không hợp lệ: {kind}")
 
+        if project_key and not (scope.forbidden_path_patterns or scope.extra_mechanical_checks):
+            rules.project_rules.pop(project_key, None)
         saved = save_environment_rules(rules, cfg_path)
         after_yaml = read_rules_yaml_text(cfg_path)
 
@@ -462,18 +489,19 @@ def rollback_rule_change(
             still_present = False
             rt = canonical_rule_type(target.rule_type or prop.rule_type)
             rid = str(target.rule_id or prop.rule_key or "")
+            scope = restored_rules.project_rules.get(target.project_key, ProjectRepositoryRules()) if target.project_key else restored_rules
             if rt == "forbidden_diff_patterns":
-                still_present = any(r.id == rid for r in restored_rules.forbidden_diff_patterns)
+                still_present = any((r.id, r.project_key) == (rid, target.project_key) for r in restored_rules.forbidden_diff_patterns)
             elif rt == "custom_audit_rules":
-                still_present = any(r.id == rid for r in restored_rules.custom_audit_rules)
+                still_present = any((r.id, r.project_key) == (rid, target.project_key) for r in restored_rules.custom_audit_rules)
             elif rt == "forbidden_path_patterns":
-                still_present = rid in restored_rules.forbidden_path_patterns
+                still_present = rid in scope.forbidden_path_patterns
             elif rt == "extra_mechanical_checks":
-                still_present = any(" ".join(c) == rid for c in restored_rules.extra_mechanical_checks)
+                still_present = any(" ".join(c) == rid for c in scope.extra_mechanical_checks)
             if not still_present:
                 prop.status = "pending_review"
                 prop.decided_at = None
-                prop.updated_at = datetime.now(timezone.utc)
+                prop.updated_at = datetime.now(UTC)
     db.commit()
 
     rb_id = record_rule_change(

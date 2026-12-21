@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, Text
 from sqlalchemy.orm import relationship
 
@@ -6,7 +6,7 @@ from app.db.database import Base
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class ProjectModel(Base):
@@ -92,6 +92,7 @@ class TaskModel(Base):
     priority_manual = Column(Boolean, default=False)
     specialist = Column(String(50), default="bug_fix")  # bug_fix | performance | code_gardening | experimental
     status = Column(String(40), default="ready")  # ready | running | verifying | completed | preview | failed | skipped
+    status_manual = Column(Boolean, nullable=False, default=False, server_default="0")
     raw_status = Column(String(80), default="READY")
     sources_json = Column(Text, default="[]")
     blame_file = Column(String(500), nullable=True)

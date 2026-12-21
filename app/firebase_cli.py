@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import selectors
 import shutil
+import signal
 import subprocess
+import tempfile
+import time
 from collections.abc import Iterator
-from typing import Any, Self
+from typing import Any, BinaryIO, Self
 from urllib.parse import unquote, urlsplit
 
 import yaml
@@ -219,7 +224,9 @@ class FirebaseCliClient:
     def __init__(self, command: list[str] | None = None, *, timeout: float = 60.0):
         self.command = command or resolve_firebase_mcp_command()
         self.timeout = timeout
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr: BinaryIO | None = None
+        self._stdout_buffer = bytearray()
         self._next_id = 1
 
     def __enter__(self) -> Self:
@@ -232,84 +239,128 @@ class FirebaseCliClient:
     def start(self) -> None:
         if self._proc is not None:
             return
-        self._proc = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        self._request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "crashpilot-ai", "version": "0.1.0"},
-            },
-        )
-        self._notify("notifications/initialized")
+        self._stderr = tempfile.TemporaryFile()
+        try:
+            self._proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr,
+                bufsize=0,
+                start_new_session=True,
+            )
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            os.set_blocking(self._proc.stdin.fileno(), False)
+            os.set_blocking(self._proc.stdout.fileno(), False)
+            self._request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "crashpilot-ai", "version": "0.1.0"},
+                },
+            )
+            self._exchange("notifications/initialized")
+        except OSError as exc:
+            self.close()
+            raise FirebaseCliError(f"Cannot start Firebase CLI MCP: {exc}") from exc
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is None:
-            return
-        try:
+        self._stdout_buffer.clear()
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
             if proc.stdin:
                 proc.stdin.close()
-        except OSError:
-            logger.debug("Failed to close Firebase CLI MCP stdin", exc_info=True)
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            try:
-                proc.kill()
-            except OSError:
-                logger.debug("Failed to kill Firebase CLI MCP process", exc_info=True)
+            if proc.stdout:
+                proc.stdout.close()
+        if self._stderr is not None:
+            self._stderr.close()
+            self._stderr = None
 
-    def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        if not self._proc or not self._proc.stdin:
+    def _exchange(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        req_id: int | None = None,
+    ) -> dict[str, Any]:
+        proc = self._proc
+        if not proc or not proc.stdin or not proc.stdout:
             raise FirebaseCliError("Firebase CLI MCP process is not running.")
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             payload["params"] = params
-        self._proc.stdin.write(json.dumps(payload) + "\n")
-        self._proc.stdin.flush()
+        if req_id is not None:
+            payload["id"] = req_id
+        pending = memoryview((json.dumps(payload) + "\n").encode("utf-8"))
+        deadline = time.monotonic() + self.timeout
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+                while pending:
+                    self._wait_for_io(selector, deadline)
+                    pending = pending[os.write(proc.stdin.fileno(), pending):]
+                if req_id is None:
+                    return {}
+                selector.unregister(proc.stdin)
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                return self._read_response(selector, proc.stdout, deadline, req_id)
+        except TimeoutError as exc:
+            self.close()
+            raise FirebaseCliError(f"Firebase CLI MCP timed out after {self.timeout:g}s ({method}).") from exc
+        except OSError as exc:
+            error = self._transport_error()
+            self.close()
+            raise error from exc
 
-    def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        if not self._proc or not self._proc.stdin or not self._proc.stdout:
-            raise FirebaseCliError("Firebase CLI MCP process is not running.")
-        req_id = self._next_id
-        self._next_id += 1
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        self._proc.stdin.write(json.dumps(payload) + "\n")
-        self._proc.stdin.flush()
+    @staticmethod
+    def _wait_for_io(selector: selectors.BaseSelector, deadline: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not selector.select(remaining):
+            raise TimeoutError
 
+    def _transport_error(self) -> FirebaseCliError:
+        stderr_tail = ""
+        if self._stderr is not None:
+            fd = self._stderr.fileno()
+            stderr_tail = os.pread(fd, 4096, max(0, os.fstat(fd).st_size - 4096)).decode(
+                "utf-8", errors="replace"
+            ).strip()
+        return FirebaseCliError(f"Firebase CLI MCP exited unexpectedly. {stderr_tail}".strip())
+
+    def _read_response(
+        self, selector: selectors.BaseSelector, stdout: BinaryIO, deadline: float, req_id: int
+    ) -> dict[str, Any]:
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                stderr_out = ""
-                if self._proc.stderr:
-                    try:
-                        stderr_out = self._proc.stderr.read().strip()
-                    except OSError:
-                        stderr_out = ""
-                raise FirebaseCliError(
-                    f"Firebase CLI MCP exited unexpectedly. {stderr_out}".strip()
-                )
-            line = line.strip()
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            newline = self._stdout_buffer.find(b"\n")
+            if newline < 0:
+                self._wait_for_io(selector, deadline)
+                chunk = os.read(stdout.fileno(), 65536)
+                if not chunk:
+                    raise BrokenPipeError
+                self._stdout_buffer.extend(chunk)
+                continue
+            line = self._stdout_buffer[:newline].strip()
+            del self._stdout_buffer[:newline + 1]
             if not line:
                 continue
             try:
                 msg = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, UnicodeError):
                 logger.debug("Ignoring non-JSON stdout line from Firebase CLI MCP: %s", line[:200])
                 continue
-            if msg.get("id") != req_id:
+            if not isinstance(msg, dict) or msg.get("id") != req_id:
                 continue
             if "error" in msg:
                 err_msg = msg["error"].get("message") or str(msg["error"])
@@ -319,6 +370,11 @@ class FirebaseCliClient:
                     )
                 raise FirebaseCliError(f"Firebase CLI MCP error: {err_msg}")
             return msg.get("result") or {}
+
+    def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        return self._exchange(method, params, req_id=req_id)
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> str:
         result = self._request("tools/call", {"name": name, "arguments": arguments or {}})

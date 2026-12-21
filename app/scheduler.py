@@ -89,7 +89,7 @@ class SyncScheduler:
                             pass
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=5)
-                        except asyncio.TimeoutError:
+                        except TimeoutError:
                             try:
                                 os.killpg(proc.pid, signal.SIGKILL)
                             except (ProcessLookupError, PermissionError):
@@ -113,28 +113,31 @@ class SyncScheduler:
         return True
 
     async def _loop(self, initial_delay_minutes: int, startup: bool) -> None:
-        if startup:
-            await self.run_once(startup=True)
-            if self.interval == 0:
-                return
-        delay = timedelta(minutes=initial_delay_minutes)
-        while True:
-            self.next_run = datetime.now() + delay
-            timed_out = False
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=delay.total_seconds())
-            except asyncio.TimeoutError:
-                timed_out = True
-            self._wake.clear()
-            project_key, cluster_id = self._target
-            self._target = (None, None)
-            if project_key:
-                await self.run_once(project_key=project_key, cluster_id=cluster_id)
-            elif timed_out:
-                await self.run_once(scheduled=True)
-            else:
-                await self.run_once()
-            delay = timedelta(minutes=self._next_tick_minutes())
+        try:
+            if startup:
+                await self.run_once(startup=True)
+                if self.interval == 0:
+                    return
+            delay = timedelta(minutes=initial_delay_minutes)
+            while True:
+                self.next_run = datetime.now() + delay
+                timed_out = False
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=delay.total_seconds())
+                except TimeoutError:
+                    timed_out = True
+                self._wake.clear()
+                project_key, cluster_id = self._target
+                self._target = (None, None)
+                if project_key:
+                    await self.run_once(project_key=project_key, cluster_id=cluster_id)
+                elif timed_out:
+                    await self.run_once(scheduled=True)
+                else:
+                    await self.run_once()
+                delay = timedelta(minutes=self._next_tick_minutes())
+        finally:
+            self._task = None
 
     def start(self, initial_delay_minutes: int | None = None, *, startup: bool = False) -> None:
         if self._task is None:

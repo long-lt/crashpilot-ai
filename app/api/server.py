@@ -1,14 +1,15 @@
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import json
 from pathlib import Path
 import platform as py_platform
 import subprocess
+import threading
 from typing import Optional
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from ipaddress import ip_address
-from urllib.parse import urlsplit
+import re
 from sqlalchemy.orm import Session, selectinload
 from app.config import project_sources
 from app.config_files import editing_config
@@ -92,6 +93,9 @@ def sync_status():
 @app.post("/api/sync/run")
 async def sync_run_now(project_key: Optional[str] = None):
     return _queue_cycle(project_key)
+
+
+_active_retry_lock = threading.Lock()
 
 
 def _queue_cycle(project_key=None, cluster_id=None):
@@ -321,7 +325,7 @@ def _update_agent_settings(payload):
             if agent_id in settings.profiles and isinstance(pdata, dict):
                 if "model" in pdata:
                     settings.profiles[agent_id].model = str(pdata.get("model") or "").strip()
-                if "timeout_sec" in pdata and pdata["timeout_sec"]:
+                if pdata.get("timeout_sec"):
                     settings.profiles[agent_id].timeout_sec = max(30, int(pdata["timeout_sec"]))
     if "pipeline_steps" in payload and isinstance(payload["pipeline_steps"], dict):
         allowed_steps = {"collect_group", "prepare_context", "agent_execution", "validate_deliver"}
@@ -658,7 +662,7 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
         s = str(value).replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt
     except Exception:
         return None
@@ -733,7 +737,7 @@ def _compute_pipeline_steps_state(latest_run: Optional[dict], has_clusters: bool
 
 
 def _build_trend_7d(issues: list[IssueModel], runs: list[dict], project_key: Optional[str] = None) -> list[dict]:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     days = [(now - timedelta(days=i)).date() for i in range(6, -1, -1)]
     created_by_day = {d.isoformat(): 0 for d in days}
     completed_by_day = {d.isoformat(): 0 for d in days}
@@ -992,12 +996,15 @@ def get_dashboard_overview_api(
         )
     activity.sort(key=lambda x: x.get("timestamp") or "", reverse=True)
 
-    # Failed / Blocked tasks (real)
+    # Failed / Blocked tasks (real — chỉ tính các dự án đang bật nếu có cấu hình)
+    enabled_project_keys = {p["key"] for p in cfg_projects if p.get("enabled", True)}
     failed_tasks = []
     for r in latest_run_by_cluster.values():
         r_st = _run_status(r)
         if classify_run_status(r_st) == "failed":
             pkey = r.get("project_key") or ""
+            if enabled_project_keys and pkey and pkey not in enabled_project_keys:
+                continue
             failed_tasks.append(
                 {
                     "run_id": r.get("run_id"),
@@ -1172,7 +1179,7 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
         or (db_proj.last_synced_at if db_proj else None)
     )
     if last_scan_dt and last_scan_dt.tzinfo is None:
-        last_scan_dt = last_scan_dt.replace(tzinfo=timezone.utc)
+        last_scan_dt = last_scan_dt.replace(tzinfo=UTC)
     interval_min = int(proj_cfg.get("scan_interval_minutes") or 60)
     next_scan_iso: Optional[str] = None
     if bool(proj_cfg.get("enabled", True)):
@@ -1183,12 +1190,12 @@ def _build_project_lifecycle_bundle(project_key: str, db: Session) -> dict:
 
     last_orch_candidates = [
         *(
-            [last_disc.created_at.replace(tzinfo=timezone.utc) if last_disc.created_at.tzinfo is None else last_disc.created_at]
+            [last_disc.created_at.replace(tzinfo=UTC) if last_disc.created_at.tzinfo is None else last_disc.created_at]
             if last_disc and last_disc.created_at
             else []
         ),
         *[
-            t.last_orchestrated_at.replace(tzinfo=timezone.utc) if t.last_orchestrated_at.tzinfo is None else t.last_orchestrated_at
+            t.last_orchestrated_at.replace(tzinfo=UTC) if t.last_orchestrated_at.tzinfo is None else t.last_orchestrated_at
             for t in task_models
             if t.last_orchestrated_at
         ],
@@ -1501,7 +1508,7 @@ def run_project_discovery_api(project_key: str, db: Session = Depends(get_db)):
     )
     scan_state_path = Path("data/context_queue/scan_state.json")
     st = _load_scan_state(scan_state_path)
-    st[project_key] = datetime.now(timezone.utc).isoformat()
+    st[project_key] = datetime.now(UTC).isoformat()
     _save_scan_state(scan_state_path, st)
 
     return {
@@ -1593,9 +1600,11 @@ def update_task_api(task_ref: str, payload: dict = Body(default_factory=dict), d
         }
         task.status = wf_to_internal[wf]
         task.raw_status = wf
+        task.status_manual = True
     elif "status" in payload and payload["status"] in ("ready", "skipped"):
         task.status = payload["status"]
         task.raw_status = payload["status"].upper()
+        task.status_manual = True
     db.commit()
     db.refresh(task)
     return {"saved": True, "task": serialize_task(task)}
@@ -1637,15 +1646,22 @@ async def retry_task_from_step_api(
     runner = ConstrainedFourStepRunner()
     req_run_id = str(payload.get("run_id") or task.latest_run_id or "").strip()
     latest_run_dict: Optional[dict] = None
+    run_dir: Optional[Path] = None
     if req_run_id:
-        rfile = Path("data/runs") / req_run_id / "report.json"
+        if not re.fullmatch(r"[\w.-]+", req_run_id) or req_run_id in {".", ".."}:
+            raise HTTPException(status_code=400, detail="run_id không hợp lệ.")
+        runs_root = Path("data/runs").resolve()
+        candidate_dir = (runs_root / req_run_id).resolve()
+        if not candidate_dir.is_relative_to(runs_root):
+            raise HTTPException(status_code=400, detail="run_id vượt ngoài thư mục data/runs.")
+        run_dir = candidate_dir
+        rfile = run_dir / "report.json"
         if rfile.is_file():
             latest_run_dict = json.loads(rfile.read_text(encoding="utf-8"))
     failure = extract_failure_info(latest_run_dict)
     from_step = int(payload.get("from_step") or (failure["resume_step"] if failure else 1))
     from app.context_collector.base import EventCluster
 
-    run_dir = Path("data/runs") / req_run_id if req_run_id else None
     can_resume = bool(
         req_run_id
         and from_step >= 3
@@ -1675,32 +1691,22 @@ async def retry_task_from_step_api(
     if not can_resume:
         task.status = "reopened"
         task.raw_status = "REOPENED"
+        task.status_manual = False
         db.commit()
         res = _queue_cycle(pkey, cluster.cluster_id)
         return {**res, "resumed": False, "from_step": 1, "run_id": req_run_id}
 
-    from app.constrained_runner.models import RuntimeVerifierConfig
+    if (scheduler and scheduler.running) or not _active_retry_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Đang có tác vụ khác chạy, chỉ chạy duy nhất 1 tác vụ tại một thời điểm.",
+        )
 
-    exec_cfg = proj.get("execution") or {}
-    rv_raw = exec_cfg.get("runtime_verifier")
-    runtime_verifier = RuntimeVerifierConfig.model_validate(rv_raw) if isinstance(rv_raw, dict) else None
-    constraint = ConstraintConfig(
-        repository_path=repo_path,
-        base_branch=str(exec_cfg.get("base_branch") or "main"),
-        dry_run=bool(exec_cfg.get("dry_run", True)),
-        **{key: exec_cfg[key] for key in ("protected_branches", "forbidden_path_patterns") if key in exec_cfg},
-        mechanical_checks=exec_cfg.get("mechanical_checks") or [],
-        verify_commands=exec_cfg.get("verify_commands") or [],
-        runtime_verifier=runtime_verifier,
-        executor_command=exec_cfg.get("executor_command"),
-        verifier_command=exec_cfg.get("verifier_command"),
-        max_retries=int(exec_cfg.get("max_retries", 1)),
-        auto_create_pr=bool(exec_cfg.get("auto_create_pr", False)),
-        auto_merge=bool(exec_cfg.get("auto_merge", False)),
-    )
+    constraint = ConstraintConfig.from_project_config(proj, repository_path=repo_path)
 
     task.status = "verifying" if from_step == 4 else "running"
     task.raw_status = "IN_REVIEW" if from_step == 4 else "IN_PROGRESS"
+    task.status_manual = False
     db.commit()
 
     tid = task.task_id
@@ -1717,6 +1723,8 @@ async def retry_task_from_step_api(
         except Exception:
             import logging
             logging.getLogger(__name__).exception("Resume failed for %s at step %s", tid, from_step)
+        finally:
+            _active_retry_lock.release()
 
     threading.Thread(target=_bg_resume, daemon=True, name=f"resume-{tid}").start()
     return {
@@ -1765,6 +1773,7 @@ async def execute_filtered_tasks_api(
         if task.status == "skipped":
             task.status = "ready"
             task.raw_status = "READY"
+            task.status_manual = False
             changed = True
     if changed:
         db.commit()
@@ -1794,6 +1803,7 @@ async def execute_task_api(
     if task and task.status == "skipped":
         task.status = "ready"
         task.raw_status = "READY"
+        task.status_manual = False
         db.commit()
     return _queue_cycle(pkey or cluster.project_key, cluster.cluster_id)
 
@@ -1813,6 +1823,24 @@ def get_run_diff_and_brief_api(run_id: str):
     brief_path = art_dir / "brief.md"
     brief_md = brief_path.read_text(encoding="utf-8", errors="replace")[:60_000] if brief_path.is_file() else ""
     return {**diff_info, "brief_markdown": brief_md}
+
+
+@app.get("/api/runs/{run_id}/live-log")
+def get_run_live_log_api(run_id: str, tail_chars: int = Query(default=40000, ge=1000, le=200000)):
+    runs_root = Path("data/runs").resolve()
+    art_dir = (runs_root / run_id).resolve()
+    if not art_dir.is_relative_to(runs_root) or not art_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy Run '{run_id}'")
+    log_file = art_dir / "live.log"
+    if not log_file.is_file():
+        return {"run_id": run_id, "exists": False, "log_text": "", "bytes": 0}
+    raw = log_file.read_text(encoding="utf-8", errors="replace")
+    return {
+        "run_id": run_id,
+        "exists": True,
+        "log_text": raw[-tail_chars:],
+        "bytes": log_file.stat().st_size,
+    }
 
 
 @app.get("/api/projects/{project_key}/verifications")

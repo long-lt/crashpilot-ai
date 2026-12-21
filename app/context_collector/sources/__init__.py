@@ -3,8 +3,8 @@ from app.context_collector.sources.crashlytics_source import CrashlyticsContextS
 from app.context_collector.sources.inbox_source import FileInputContextSource, InboxJsonContextSource
 
 __all__ = [
-    "CrashlyticsContextSource",
     "CodeAuditContextSource",
+    "CrashlyticsContextSource",
     "FileInputContextSource",
     "InboxJsonContextSource",
 ]

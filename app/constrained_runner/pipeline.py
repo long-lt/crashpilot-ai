@@ -8,14 +8,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 import yaml
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Optional
 
 from app.analyzer.source_mapper import build_diagnosis_report
+from app.constrained_runner.flutter_checks import sqlite_preflight
 from app.constrained_runner.isolation import run_agent
 from app.constrained_runner.agents import (
     AgentSettings,
@@ -174,6 +176,7 @@ class ConstrainedFourStepRunner:
     def __init__(self, runs_dir: Path | str = "data/runs", agent_settings: Optional[AgentSettings] = None):
         self.runs_dir = Path(runs_dir)
         self._agent_settings = agent_settings
+        self.on_report = None
 
     def run(
         self, cluster: EventCluster, config: ConstraintConfig, task_id: Optional[str] = None
@@ -292,7 +295,7 @@ class ConstrainedFourStepRunner:
         execution_config.auto_merge = config.auto_merge and not any(
             fnmatch.fnmatchcase(config.base_branch, rule) for rule in config.protected_branches
         )
-        env_rules_stage1 = load_environment_rules()
+        env_rules_stage1 = load_environment_rules().repository_rules_for(cluster.project_key)
         execution_config.forbidden_path_patterns = list(
             dict.fromkeys([*config.forbidden_path_patterns, *env_rules_stage1.forbidden_path_patterns])
         )
@@ -324,54 +327,66 @@ class ConstrainedFourStepRunner:
             )
 
         cumulative_attempts = list((prev_step3.details.get("attempts") or []) if prev_step3 else [])
-        if from_step == 3:
-            mark_running(3, "Isolated Execution & Mechanical Checks")
-            step3 = self.step_3_execute_and_check(
-                cluster,
-                track,
-                execution_config,
-                brief_path,
-                start_attempt=len(cumulative_attempts) + 1,
-            )
-            cumulative_attempts.extend(list(step3.details.get("attempts") or []))
-            step3.details["attempts"] = list(cumulative_attempts)
-            steps = [step1, step2, step3]
-            if step3.status != StepStatus.PASSED:
-                return self._finalize(
-                    run_id, cluster, track, config, branch_name,
-                    "BLOCKED" if step3.status == StepStatus.BLOCKED else "FAILED",
-                    steps, artifacts_dir, task_id=task_id, verification_rounds=verification_rounds,
-                )
-        else:
-            step3 = prev_step3
-            assert step3 is not None
+        last_feedback = str((verification_rounds[-1].get("feedback") if verification_rounds else "") or "")
+        max_heal_rounds = 1 if config.dry_run else (config.max_retries + 1)
 
-        attempt_no = len(verification_rounds) + 1
-        mark_running(4, "Independent Verification & PR Gate")
-        step4, final_status, pr_url, verifier_feedback = self.step_4_verify_and_pr_gate(
-            cluster, track, execution_config, branch_name, brief_path, step3, artifacts_dir,
-            step1.details.get("base_commit"), attempt_no=attempt_no,
-        )
-        steps = [step1, step2, step3, step4]
-        s4_det = step4.details or {}
-        last_att = cumulative_attempts[-1] if cumulative_attempts else {}
-        verification_rounds.append(
-            {
-                "attempt": attempt_no,
-                "agent": (last_att.get("executor") or {}).get("agent") or step3.details.get("selected_agent"),
-                "mechanical_passed": True,
-                "mechanical_checks": last_att.get("checks") or [],
-                "stage_4a": s4_det.get("stage_4a", "PASS" if step4.status == StepStatus.PASSED else "FAIL"),
-                "stage_4b": s4_det.get("stage_4b", "BLOCKED" if step4.status != StepStatus.PASSED else "SKIP"),
-                "stage_4c": s4_det.get("stage_4c", "BLOCKED" if step4.status != StepStatus.PASSED else "SKIP"),
-                "passed": step4.status == StepStatus.PASSED,
-                "verdict": "PASS" if step4.status == StepStatus.PASSED else "FAIL",
-                "feedback": verifier_feedback,
-                "patch_file": s4_det.get("attempt_patch_file"),
-                "patch_sha256": s4_det.get("patch_sha256"),
-            }
-        )
-        return self._finalize(
+        for heal_idx in range(max_heal_rounds):
+            if from_step == 3 or heal_idx > 0:
+                mark_running(3, "Isolated Execution & Mechanical Checks")
+                step3 = self.step_3_execute_and_check(
+                    cluster,
+                    track,
+                    execution_config,
+                    brief_path,
+                    initial_error=last_feedback,
+                    start_attempt=len(cumulative_attempts) + 1,
+                )
+                cumulative_attempts.extend(list(step3.details.get("attempts") or []))
+                step3.details["attempts"] = list(cumulative_attempts)
+                steps = [step1, step2, step3]
+                if step3.status != StepStatus.PASSED:
+                    return self._finalize(
+                        run_id, cluster, track, config, branch_name,
+                        "BLOCKED" if step3.status == StepStatus.BLOCKED else "FAILED",
+                        steps, artifacts_dir, task_id=task_id, verification_rounds=verification_rounds,
+                    )
+            else:
+                step3 = prev_step3
+                assert step3 is not None
+
+            attempt_no = len(verification_rounds) + 1
+            mark_running(4, "Independent Verification & PR Gate")
+            step4, final_status, pr_url, verifier_feedback = self.step_4_verify_and_pr_gate(
+                cluster, track, execution_config, branch_name, brief_path, step3, artifacts_dir,
+                step1.details.get("base_commit"), attempt_no=attempt_no,
+            )
+            steps = [step1, step2, step3, step4]
+            s4_det = step4.details or {}
+            last_att = cumulative_attempts[-1] if cumulative_attempts else {}
+            verification_rounds.append(
+                {
+                    "attempt": attempt_no,
+                    "agent": (last_att.get("executor") or {}).get("agent") or step3.details.get("selected_agent"),
+                    "mechanical_passed": True,
+                    "mechanical_checks": last_att.get("checks") or [],
+                    "verify_checks": s4_det.get("verify_checks") or [],
+                    "stage_4a": s4_det.get("stage_4a", "PASS" if step4.status == StepStatus.PASSED else "FAIL"),
+                    "stage_4b": s4_det.get("stage_4b", "BLOCKED" if step4.status != StepStatus.PASSED else "SKIP"),
+                    "stage_4c": s4_det.get("stage_4c", "BLOCKED" if step4.status != StepStatus.PASSED else "SKIP"),
+                    "passed": step4.status == StepStatus.PASSED,
+                    "verdict": "PASS" if step4.status == StepStatus.PASSED else "FAIL",
+                    "feedback": verifier_feedback,
+                    "patch_file": s4_det.get("attempt_patch_file"),
+                    "patch_sha256": s4_det.get("patch_sha256"),
+                }
+            )
+            if final_status == "VERIFICATION_FAILED" and heal_idx + 1 < max_heal_rounds and verifier_feedback:
+                last_feedback = verifier_feedback
+                from_step = 3
+                continue
+            break
+
+        return self._finalize_verified_run(
             run_id, cluster, track, config, branch_name, final_status, steps, artifacts_dir,
             pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
         )
@@ -383,7 +398,7 @@ class ConstrainedFourStepRunner:
         preview: Path | None,
         task_id: Optional[str] = None,
     ) -> PipelineRunReport:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         run_id = f"run_{cluster.cluster_id}_{stamp}_{uuid4().hex[:12]}"
         artifacts_dir = self.runs_dir / run_id
         artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -454,7 +469,7 @@ class ConstrainedFourStepRunner:
                 defaults = [[str(local_pytest), "-q"]]
         execution_config.auto_merge = config.auto_merge and not any(
             fnmatch.fnmatchcase(config.base_branch, rule) for rule in config.protected_branches)
-        env_rules_stage1 = load_environment_rules()
+        env_rules_stage1 = load_environment_rules().repository_rules_for(cluster.project_key)
         execution_config.forbidden_path_patterns = list(
             dict.fromkeys([*config.forbidden_path_patterns, *env_rules_stage1.forbidden_path_patterns])
         )
@@ -473,8 +488,12 @@ class ConstrainedFourStepRunner:
                           "PYTHONDONTWRITEBYTECODE=1"])
             execution_config.mechanical_checks = [guard + cmd for cmd in
                 execution_config.mechanical_checks]
-            execution_config.verify_commands = [guard + cmd for cmd in
-                (config.verify_commands or detect_independent_verify_checks(preview))]
+            preview_checks = list(config.verify_commands or detect_independent_verify_checks(preview))
+            if config.flutter_acceptance.get(cluster.cluster_id):
+                flutter_cmd = [shutil.which("flutter") or "flutter", "test", "--no-pub"]
+                if flutter_cmd not in preview_checks:
+                    preview_checks.append(flutter_cmd)
+            execution_config.verify_commands = [guard + cmd for cmd in preview_checks]
         # --- BƯỚC 2: Tổng hợp ngữ cảnh & Kế hoạch chuyên trách ---
         mark_running(2, "Context & Brief Synthesis")
         step2, brief_path = self.step_2_synthesize_brief(
@@ -530,6 +549,7 @@ class ConstrainedFourStepRunner:
                     "agent": (last_att.get("executor") or {}).get("agent") or step3.details.get("selected_agent"),
                     "mechanical_passed": True,
                     "mechanical_checks": last_att.get("checks") or [],
+                    "verify_checks": s4_det.get("verify_checks") or [],
                     "stage_4a": s4_det.get("stage_4a", "PASS" if step4.status == StepStatus.PASSED else "FAIL"),
                     "stage_4b": s4_det.get("stage_4b", "SKIP"),
                     "stage_4c": s4_det.get("stage_4c", "SKIP"),
@@ -557,16 +577,7 @@ class ConstrainedFourStepRunner:
                     ["git", "worktree", "remove", execution_config.repository_path],
                     cwd=Path(config.repository_path).expanduser(), capture_output=True,
                 )
-            if (not config.dry_run and step4.status == StepStatus.PASSED
-                    and step3.details["attempts"][-1]["executor"].get("exit_code") == 0
-                    and any(event.checklist_item for event in cluster.events)):
-                step4.details["processing_status"] = final_status
-                pending = self._finalize(
-                    run_id, cluster, track, config, branch_name, "CHECKLIST_UPDATE_PENDING",
-                    steps, artifacts_dir, pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
-                )
-                return self.finish_checklist(cluster, pending)
-            return self._finalize(
+            return self._finalize_verified_run(
                 run_id, cluster, track, config, branch_name, final_status, steps, artifacts_dir,
                 pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
             )
@@ -645,6 +656,7 @@ class ConstrainedFourStepRunner:
         available_branches = git_info.get("branches") or []
         current_branch: Optional[str] = None
         base_commit = None
+        readiness = None
         if not config.dry_run:
             worktree = (artifacts_dir / "worktree").resolve()
             current_branch = f"crashpilot/{artifacts_dir.name}"
@@ -694,6 +706,14 @@ class ConstrainedFourStepRunner:
                     summary=f"Không thể khởi tạo dependencies Flutter/Dart trong worktree: {bootstrap_err}",
                     details={"reason": "pub_get_failed", "repo_root": str(worktree), "base_commit": base_commit},
                 ), current_branch
+            readiness = sqlite_preflight(source_repo, worktree, artifacts_dir / "live.log", config.check_timeout_sec)
+            if readiness and not readiness["passed"]:
+                return StepResult(
+                    step_number=1, name="Scope & Constraint Guard", status=StepStatus.BLOCKED,
+                    summary=f"Môi trường Flutter test chưa sẵn sàng (SQLite): {readiness['cause']}",
+                    details={"reason": "flutter_sqlite_preflight", "flutter_sqlite": readiness,
+                             "repo_root": str(worktree), "base_commit": base_commit},
+                ), current_branch
         elif preview is not None:
             try:
                 self._copy_preview(repo_root.resolve(), preview, is_git)
@@ -714,6 +734,7 @@ class ConstrainedFourStepRunner:
                 ),
                 details={
                     "repo_root": str(repo_root.resolve()),
+                    "flutter_sqlite": readiness,
                     "is_git": is_git,
                     "checked_out_branch": checked_out_branch,
                     "base_branch": config.base_branch,
@@ -770,16 +791,36 @@ class ConstrainedFourStepRunner:
 
         for cand in candidates:
             prof = agent_settings.profiles.get(cand.agent_id)
-            res = run_agent(
-                cand.command,
-                repo_dir,
-                writable=False,
-                inputs=[cluster_file],
-                variables={"CI": "1"},
-                timeout=min(cand.timeout_sec, 120),
-                credential_names=prof.credential_env if prof else (),
-                proxy_port=prof.loopback_proxy_port if prof else None,
-            )
+            triage_timeout = min(cand.timeout_sec, 180)
+            try:
+                res = run_agent(
+                    cand.command,
+                    repo_dir,
+                    writable=False,
+                    inputs=[cluster_file],
+                    variables={"CI": "1"},
+                    timeout=triage_timeout,
+                    credential_names=prof.credential_env if prof else (),
+                    proxy_port=prof.loopback_proxy_port if prof else None,
+                    log_path=cluster_file.with_name("live.log"),
+                )
+            except subprocess.TimeoutExpired:
+                step1.details["collector_agent"] = {
+                    "executed": True,
+                    "agent": f"{cand.agent_id} ({cand.label})",
+                    "exit_code": -1,
+                    "timed_out": True,
+                    "error_tail": f"Triage agent timeout sau {triage_timeout}s — dùng track mặc định ({default_track.value}).",
+                }
+                continue
+            except OSError as exc:
+                step1.details["collector_agent"] = {
+                    "executed": True,
+                    "agent": f"{cand.agent_id} ({cand.label})",
+                    "exit_code": -1,
+                    "error_tail": str(exc)[-300:],
+                }
+                continue
             clean_out = ansi_re.sub("", (res.stdout or "")).strip()
             if res.returncode == 0 and clean_out:
                 m_track = re.search(
@@ -852,6 +893,14 @@ class ConstrainedFourStepRunner:
             header_lines.append(f"- **AI Triage Hypothesis (Step 1)**: {triage_hypothesis}")
         header_lines.extend(["", diagnosis.markdown_report])
 
+        criteria = config.flutter_acceptance.get(cluster.cluster_id, [])
+        if criteria:
+            header_lines.extend(["", "## Kiểm thử nghiệm thu Flutter",
+                "Tạo widget test riêng cho từng yêu cầu với tên chính xác bên dưới. "
+                "Dựng trạng thái dữ liệu, cuộn vào viewport và kiểm tra nội dung hiển thị. "
+                "Với tiêu chí bố cục, đo khung chữ, clipping và ellipsis ở đúng chiều rộng "
+                "hoặc đối chiếu golden. Chỉ tìm nhãn hoặc kiểm tra exception là chưa đủ.",
+                *[f"- {name}" for name in criteria]])
         brief_md = "\n".join(header_lines)
         brief_path = artifacts_dir / "brief.md"
         brief_path.write_text(brief_md, encoding="utf-8")
@@ -859,6 +908,7 @@ class ConstrainedFourStepRunner:
         mapped_files = [loc.resolved_path for loc in diagnosis.locations if loc.resolved_path]
         agent_settings = self._agent_settings or load_agent_settings()
         context_agent_info: dict = {"executed": False}
+        context_attempts = []
         used_ctx_agent = ""
 
         if not config.dry_run and not config.executor_command and agent_settings.enable_agent_execution:
@@ -871,16 +921,46 @@ class ConstrainedFourStepRunner:
             ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
             for cand in candidates:
                 prof = agent_settings.profiles.get(cand.agent_id)
-                res = run_agent(
-                    cand.command,
-                    repo_dir,
-                    writable=False,
-                    inputs=[brief_path],
-                    variables={"CI": "1"},
-                    timeout=min(cand.timeout_sec, 180),
-                    credential_names=prof.credential_env if prof else (),
-                    proxy_port=prof.loopback_proxy_port if prof else None,
-                )
+                ctx_timeout = cand.timeout_sec
+                started = time.monotonic()
+                attempt = {"agent": cand.agent_id, "timeout_sec": ctx_timeout}
+                context_attempts.append(attempt)
+                try:
+                    res = run_agent(
+                        cand.command,
+                        repo_dir,
+                        writable=False,
+                        inputs=[brief_path],
+                        variables={"CI": "1"},
+                        timeout=ctx_timeout,
+                        credential_names=prof.credential_env if prof else (),
+                        proxy_port=prof.loopback_proxy_port if prof else None,
+                        log_path=brief_path.with_name("live.log"),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    attempt.update(status="timeout", stdout_present=bool(exc.output), stderr_present=bool(exc.stderr))
+                    context_agent_info = {
+                        "executed": True,
+                        "agent": f"{cand.agent_id} ({cand.label})",
+                        "exit_code": -1,
+                        "timed_out": True,
+                        "fallback": True,
+                        "error_tail": f"Context agent timeout sau {ctx_timeout}s — dùng bản nháp brief.md để tiếp tục Bước 3.",
+                    }
+                    continue
+                except OSError as exc:
+                    attempt["status"] = "launch_error"
+                    context_agent_info = {
+                        "executed": True,
+                        "agent": f"{cand.agent_id} ({cand.label})",
+                        "exit_code": -1,
+                        "fallback": True,
+                        "error_tail": str(exc)[-300:],
+                    }
+                    continue
+                finally:
+                    attempt["elapsed_sec"] = round(time.monotonic() - started, 1)
+                attempt.update(status="exited", exit_code=res.returncode)
                 clean_out = ansi_re.sub("", (res.stdout or "")).strip()
                 if res.returncode == 0 and clean_out:
                     discovered: list[str] = []
@@ -926,8 +1006,17 @@ class ConstrainedFourStepRunner:
                     "error_tail": ((res.stderr or res.stdout or "").strip())[-300:],
                 }
 
+        if context_attempts:
+            context_agent_info["attempts"] = context_attempts
         total_locs = max(len(diagnosis.locations), len(mapped_files))
-        agent_suffix = f", agent={used_ctx_agent}" if used_ctx_agent else ""
+        if used_ctx_agent:
+            agent_suffix = f", agent={used_ctx_agent}"
+        elif context_agent_info.get("timed_out"):
+            agent_suffix = f", fallback brief nháp (context agent timeout)"
+        elif context_agent_info.get("fallback"):
+            agent_suffix = f", fallback brief nháp (context agent lỗi)"
+        else:
+            agent_suffix = ""
         return (
             StepResult(
                 step_number=2,
@@ -1031,6 +1120,7 @@ class ConstrainedFourStepRunner:
                             timeout=exec_timeout,
                             credential_names=profile.credential_env if profile else (),
                             proxy_port=profile.loopback_proxy_port if profile else None,
+                            log_path=brief_path.with_name("live.log"),
                         )
                         attempt_entry["executor"] = {
                             "agent": agent_label,
@@ -1040,6 +1130,11 @@ class ConstrainedFourStepRunner:
                         }
                         if exec_res.returncode == 0:
                             break
+                    except subprocess.TimeoutExpired:
+                        attempt_entry["executor"] = {
+                            "agent": agent_label, "exit_code": -1, "timeout_sec": exec_timeout,
+                            "stdout_tail": "", "stderr_tail": f"Hết thời gian sau {exec_timeout}s",
+                        }
                     except Exception as exc:
                         attempt_entry["executor"] = {
                             "agent": agent_label,
@@ -1071,7 +1166,7 @@ class ConstrainedFourStepRunner:
                     if config.dry_run:
                         res = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=config.check_timeout_sec)
                     else:
-                        res = run_agent(cmd, repo_root, writable=True, inputs=[], variables={}, timeout=config.check_timeout_sec)
+                        res = run_agent(cmd, repo_root, writable=True, inputs=[], variables={}, timeout=config.check_timeout_sec, log_path=brief_path.with_name("live.log"))
                     passed = res.returncode == 0
                     tail = (res.stdout + "\n" + res.stderr).strip()[-600:]
                     if not passed:
@@ -1093,6 +1188,37 @@ class ConstrainedFourStepRunner:
                     )
 
                 if cmd[-3:] == ["pub", "get", "--offline"] and not attempt_entry["checks"][-1]["passed"]:
+                    last_chk = attempt_entry["checks"][-1]
+                    last_out = str(last_chk.get("output_tail") or "")
+                    cache_miss = last_chk.get("exit_code") == 69 or "without --offline" in last_out
+                    if cache_miss and not config.dry_run:
+                        online_cmd = cmd[:-1]
+                        try:
+                            res_online = run_agent(
+                                online_cmd, repo_root, writable=True, inputs=[], variables={}, timeout=config.check_timeout_sec
+                            )
+                            online_ok = res_online.returncode == 0
+                            online_tail = (res_online.stdout + "\n" + res_online.stderr).strip()[-600:]
+                            attempt_entry["checks"].append(
+                                {
+                                    "cmd": " ".join(online_cmd),
+                                    "exit_code": res_online.returncode,
+                                    "passed": online_ok,
+                                    "output_tail": online_tail,
+                                }
+                            )
+                            if online_ok:
+                                # Phục hồi trạng thái passed cho bước pub get để tiếp tục chạy dart analyze
+                                all_passed = executor.get("exit_code", 0) == 0
+                                if failed_outputs and failed_outputs[-1].startswith(f"$ {' '.join(cmd)}"):
+                                    failed_outputs.pop()
+                                continue
+                            failed_outputs.append(f"$ {' '.join(online_cmd)}\n{online_tail}")
+                        except Exception as exc:
+                            failed_outputs.append(f"$ {' '.join(online_cmd)}\n{exc}")
+                            attempt_entry["checks"].append(
+                                {"cmd": " ".join(online_cmd), "exit_code": -1, "passed": False, "output_tail": str(exc)}
+                            )
                     break
 
             previous_error = "\n\n".join(failed_outputs)
@@ -1110,7 +1236,7 @@ class ConstrainedFourStepRunner:
             step_number=3,
             name="Isolated Execution & Mechanical Checks",
             status=StepStatus.FAILED,
-            summary=f"Kiểm tra cơ học thất bại sau {max_attempts} lượt chạy (agent={agent_label}).",
+            summary=f"Lượt {attempt} ({agent_label}): {previous_error[:600]}",
             details={"selected_agent": agent_label, "attempts": attempts_log},
         )
 
@@ -1157,7 +1283,9 @@ class ConstrainedFourStepRunner:
                             shutil.copyfile(index_path, env["GIT_INDEX_FILE"])
                         else:
                             git("read-tree", head, env=env)
-                    git("add", "-A", env=env)
+                    git("add", "-A", "--", ".", ":!.local_flutter", ":!.tmp_config", ":!.tmp_home", env=env)
+                    for scratch_dir in (".local_flutter", ".tmp_config", ".tmp_home"):
+                        subprocess.run(["git", "reset", "-q", "HEAD", "--", scratch_dir], cwd=repo_root, env=env, capture_output=True)
                     tree = git("write-tree", env=env).strip()
                 args = ("--no-ext-diff", "--no-renames", head, tree)
                 changed_files = git("diff", "--name-only", "-z", *args).split("\0")[:-1]
@@ -1172,7 +1300,9 @@ class ConstrainedFourStepRunner:
                 ), "VERIFICATION_FAILED", None, ""
 
         # Kiểm tra vi phạm đường dẫn cấm (hợp nhất từ config + environment_rules.yaml)
-        forbidden_pats = set(config.forbidden_path_patterns) | set(env_rules.forbidden_path_patterns)
+        forbidden_pats = set(config.forbidden_path_patterns) | set(
+            env_rules.repository_rules_for(cluster.project_key).forbidden_path_patterns
+        )
         task_text = "\n".join([cluster.title or "", *(ev.body or "" for ev in cluster.events)])
         violations = [
             f for f in changed_files
@@ -1211,6 +1341,8 @@ class ConstrainedFourStepRunner:
             env_rules=env_rules,
             timeout_sec=config.check_timeout_sec,
             project_key=cluster.project_key,
+            **({"flutter_acceptance": config.flutter_acceptance[cluster.cluster_id]}
+               if config.flutter_acceptance.get(cluster.cluster_id) else {}),
         )
         stage_4a = "PASS" if verification.passed else "FAIL"
 
@@ -1241,6 +1373,7 @@ class ConstrainedFourStepRunner:
                 repo_root=repo_root,
                 cfg=config.runtime_verifier,
                 artifacts_dir=artifacts_dir,
+                live=not config.dry_run,
             )
             runtime_required = bool(config.runtime_verifier and config.runtime_verifier.enabled)
             if runtime_required and not runtime_outcome.executed:
@@ -1503,6 +1636,39 @@ class ConstrainedFourStepRunner:
         step.summary = "PR đã được merge." if merged else "PR đã đóng mà chưa merge."
         self._save_report(report)
 
+    def _finalize_verified_run(
+        self,
+        run_id: str,
+        cluster: EventCluster,
+        track: AgentTrack,
+        config: ConstraintConfig,
+        branch_name: str | None,
+        final_status: str,
+        steps: list[StepResult],
+        artifacts_dir: Path,
+        *,
+        pr_url: str | None,
+        task_id: str | None,
+        verification_rounds: list[dict],
+    ) -> PipelineRunReport:
+        step3, step4 = steps[-2:]
+        attempts = step3.details.get("attempts") or []
+        executor = (attempts[-1].get("executor") or {}) if attempts else {}
+        update_checklist = (
+            not config.dry_run
+            and step4.status == StepStatus.PASSED
+            and executor.get("exit_code") == 0
+            and any(event.checklist_item for event in cluster.events)
+        )
+        if update_checklist:
+            step4.details["processing_status"] = final_status
+        report = self._finalize(
+            run_id, cluster, track, config, branch_name,
+            "CHECKLIST_UPDATE_PENDING" if update_checklist else final_status,
+            steps, artifacts_dir, pr_url=pr_url, task_id=task_id, verification_rounds=verification_rounds,
+        )
+        return self.finish_checklist(cluster, report) if update_checklist else report
+
     def finish_checklist(self, cluster: EventCluster, report: PipelineRunReport) -> PipelineRunReport:
         step = report.steps[-1]
         try:
@@ -1535,7 +1701,12 @@ class ConstrainedFourStepRunner:
         task_id: Optional[str] = None,
         verification_rounds: Optional[list[dict]] = None,
     ) -> PipelineRunReport:
+        acceptance = dict.fromkeys(config.flutter_acceptance.get(cluster.cluster_id, []), "not_run")
+        for step in steps:
+            for check in step.details.get("verify_checks", []):
+                acceptance.update(check.get("acceptance", {}))
         report = PipelineRunReport(
+            flutter_acceptance_results=acceptance,
             run_id=run_id,
             cluster_id=cluster.cluster_id,
             task_id=task_id,
@@ -1564,6 +1735,8 @@ class ConstrainedFourStepRunner:
             encoding="utf-8",
         )
         tmp_path.replace(artifacts_dir / "report.json")
+        if self.on_report:
+            self.on_report(report)
         return report
 
     def _finalize(
@@ -1649,24 +1822,7 @@ class ConstrainedFourStepRunner:
                                     if step.status == StepStatus.RUNNING:
                                         step.status = StepStatus.FAILED
                                         step.summary = "Tiến trình đã dừng trước khi hoàn tất bước này."
-                                if report.branch_name and not report.dry_run and report.steps:
-                                    checkout = (report_file.parent / "worktree").resolve()
-                                    owner = Path(report.repository_path).expanduser()
-                                    base = report.steps[0].details.get("base_commit")
-                                    if checkout.exists() and owner.is_dir():
-                                        subprocess.run(
-                                            ["git", "worktree", "remove", "--force", str(checkout)],
-                                            cwd=owner,
-                                            capture_output=True,
-                                            timeout=30,
-                                        )
-                                    if base and not checkout.exists() and owner.is_dir():
-                                        subprocess.run(
-                                            ["git", "update-ref", "-d", f"refs/heads/{report.branch_name}", base],
-                                            cwd=owner,
-                                            capture_output=True,
-                                            timeout=15,
-                                        )
+                                # Observing an interrupted run must preserve its local edits and branch.
                                 self._save_report(report)
                 # Older releases counted a skipped Live executor as a completed task.
                 if not report.dry_run and report.overall_status == "VERIFIED_NO_CHANGES":

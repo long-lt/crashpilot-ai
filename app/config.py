@@ -287,7 +287,7 @@ def _upsert_project_config(payload: dict[str, Any], path: str | None = None) -> 
             cur_rv.update(rv_in)
             exec_cfg["runtime_verifier"] = cur_rv
         git_info = inspect_git_repository(item.get("repository_path"))
-        if "base_branch" in payload and payload["base_branch"]:
+        if payload.get("base_branch"):
             req_branch = str(payload["base_branch"]).strip()
             if git_info["is_git"] and git_info["branches"] and req_branch not in git_info["branches"]:
                 raise ValueError(

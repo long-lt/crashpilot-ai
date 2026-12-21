@@ -36,7 +36,23 @@ class ContextCollectorManager:
     def list_sources(self) -> list[str]:
         return list(self._sources.keys())
 
-    def collect_all(self, only_sources: Optional[list[str]] = None, *, project_key: str | None = None) -> CollectionResult:
+    def collect_all(
+        self,
+        only_sources: Optional[list[str]] = None,
+        *,
+        project_key: str | None = None,
+        project_keys: set[str] | None = None,
+        crashlytics_sync_errors: dict[str, str] | None = None,
+    ) -> CollectionResult:
+        scope = {project_key} if project_key else project_keys
+        crashlytics_sync_errors = crashlytics_sync_errors or {}
+
+        def eligible(event: ContextEvent) -> bool:
+            return (
+                (scope is None or event.project_key in scope)
+                and not (event.source == "crashlytics" and event.project_key in crashlytics_sync_errors)
+            )
+
         selected = list(self._sources)
         if only_sources:
             selected = []
@@ -58,7 +74,7 @@ class ContextCollectorManager:
                 if not ready:
                     statuses.append(SourceRunStatus(source=name, status="unconfigured", message=reason))
                     continue
-                events = source.collect()
+                events = [event for event in source.collect() if eligible(event)]
                 for event in events:
                     event.collector_key = str(getattr(source, "input_path", name))
                 all_events.extend(events)
@@ -73,8 +89,6 @@ class ContextCollectorManager:
             except Exception as exc:
                 statuses.append(SourceRunStatus(source=name, status="error", message=str(exc)))
 
-        if project_key:
-            all_events = [event for event in all_events if event.project_key == project_key]
         clusters = self.queue.cluster_events(all_events)
         successful = {str(getattr(self._sources[st.source], "input_path", st.source))
                       for st in statuses if st.status == "ok"}
@@ -85,7 +99,7 @@ class ContextCollectorManager:
             retained = []
             for old in self.queue.load():
                 for event in old.events:
-                    if project_key and event.project_key != project_key:
+                    if not eligible(event):
                         retained.append(event)
                         continue
                     origin = event.collector_key or event.source
@@ -97,6 +111,10 @@ class ContextCollectorManager:
                         if origin in unavailable:
                             unavailable[origin].status = "error"
             saved_path = self.queue.save(self.queue.cluster_events(retained + all_events))
+        statuses.extend(
+            SourceRunStatus(source=f"crashlytics [{key}]", status="error", message=message)
+            for key, message in crashlytics_sync_errors.items()
+        )
         # Retained events stay visible, but stale data is never dispatched for execution.
         return CollectionResult(
             statuses=statuses,

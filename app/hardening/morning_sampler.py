@@ -7,7 +7,7 @@ Thực hiện đúng vòng phản hồi khép kín trên sơ đồ `kien truc.sv
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import json
 import re
 import tempfile
@@ -110,19 +110,21 @@ def _heuristic_proposals_from_digests(
     digests: list[dict[str, Any]],
     rules: EnvironmentRules,
 ) -> list[dict[str, Any]]:
-    existing_diff_ids = {r.id for r in rules.forbidden_diff_patterns}
-    existing_audit_ids = {r.id for r in rules.custom_audit_rules}
-    existing_paths = set(rules.forbidden_path_patterns)
+    existing_ids = {(r.project_key, r.id) for r in [*rules.forbidden_diff_patterns, *rules.custom_audit_rules]}
 
-    proposals_by_id: dict[str, dict[str, Any]] = {}
+    proposals_by_id: dict[tuple[str | None, str], dict[str, Any]] = {}
 
     def _add_proposal(prop_id: str, item: dict[str, Any], d_item: dict[str, Any]) -> None:
-        if prop_id in existing_diff_ids or prop_id in existing_audit_ids or prop_id in existing_paths:
+        project_key = d_item.get("project_key") or None
+        rule_key = (project_key, prop_id)
+        kind = item.get("kind", "diff_rule")
+        if (None, prop_id) in existing_ids or rule_key in existing_ids:
+            return
+        if kind == "forbidden_path" and prop_id in rules.repository_rules_for(project_key).forbidden_path_patterns:
             return
         run_id = d_item["run_id"]
-        kind = item.get("kind", "diff_rule")
-        if prop_id not in proposals_by_id:
-            proposals_by_id[prop_id] = {
+        if rule_key not in proposals_by_id:
+            proposals_by_id[rule_key] = {
                 **item,
                 "id": prop_id,
                 "rule_type": canonical_rule_type(kind),
@@ -133,8 +135,8 @@ def _heuristic_proposals_from_digests(
                 "source_cluster_id": d_item.get("cluster_id"),
                 "source_runs": [run_id],
             }
-        elif run_id not in proposals_by_id[prop_id]["source_runs"]:
-            proposals_by_id[prop_id]["source_runs"].append(run_id)
+        elif run_id not in proposals_by_id[rule_key]["source_runs"]:
+            proposals_by_id[rule_key]["source_runs"].append(run_id)
 
     for d in digests:
         verdict_low = (d.get("verdict_excerpt") or "").lower()
@@ -184,7 +186,7 @@ def _heuristic_proposals_from_digests(
 
         # 4. Phát hiện chạm vào file lock / cấu hình ký ứng dụng nhạy cảm
         for ch_file in changed:
-            if ch_file.endswith(("key.properties", "ExportOptions.plist")) and ch_file not in existing_paths:
+            if ch_file.endswith(("key.properties", "ExportOptions.plist")):
                 _add_proposal(
                     ch_file,
                     {
@@ -247,9 +249,14 @@ def sample_recent_runs(
     }
 
 
-def _validate_ai_proposals(raw_items: list[Any], rules: EnvironmentRules) -> list[dict[str, Any]]:
-    existing_ids = {r.id for r in rules.forbidden_diff_patterns} | {r.id for r in rules.custom_audit_rules}
-    existing_paths = set(rules.forbidden_path_patterns)
+def _validate_ai_proposals(
+    raw_items: list[Any], rules: EnvironmentRules, project_key: str | None = None
+) -> list[dict[str, Any]]:
+    existing_ids = {
+        r.id for r in [*rules.forbidden_diff_patterns, *rules.custom_audit_rules]
+        if r.project_key in (None, project_key)
+    }
+    existing_paths = set(rules.repository_rules_for(project_key).forbidden_path_patterns)
     valid: list[dict[str, Any]] = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -366,7 +373,7 @@ def propose_rules_with_ai_agent(
             try:
                 parsed = json.loads(m_json.group(0))
                 if isinstance(parsed, list):
-                    ai_props = _validate_ai_proposals(parsed, rules)
+                    ai_props = _validate_ai_proposals(parsed, rules, project_key)
             except Exception:
                 ai_props = []
 
@@ -420,7 +427,7 @@ def sync_rule_proposals_to_db(
         (r.project_key or "", r.rule_key): r for r in existing_rows
     }
     next_n = _next_proposal_number(db)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     t_by_cls = task_by_cluster or {}
     t_by_run = task_by_run or {}
     dirty = False
@@ -546,7 +553,7 @@ def decide_rule_proposal(
         raise ValueError(f"Không tìm thấy đề xuất '{proposal_id}'.")
 
     act = (decision or "").strip().lower()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if act == "reject":
         row.status = "rejected"
         row.decided_at = now
@@ -556,6 +563,8 @@ def decide_rule_proposal(
 
     if act != "approve":
         raise ValueError("Hành động không hợp lệ (chỉ chấp nhận 'approve' hoặc 'reject').")
+    if scope not in {"global", "project"} or (scope == "project" and not row.project_key):
+        raise ValueError("Phạm vi luật không hợp lệ hoặc đề xuất chưa gắn với dự án.")
 
     payload = json.loads(row.payload_json or "{}")
     eff_proj = row.project_key if scope == "project" else None

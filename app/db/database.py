@@ -30,9 +30,13 @@ def get_db():
 
 def init_db():
     import app.db.models  # noqa: F401
-    Base.metadata.create_all(bind=engine)
-    # create_all skips indexes on tables already present in pre-upgrade databases.
     with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        Base.metadata.create_all(bind=conn)
+        if not any(row[1] == "status_manual" for row in conn.exec_driver_sql("PRAGMA table_info(tasks)")):
+            conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN status_manual BOOLEAN NOT NULL DEFAULT 0")
+            conn.exec_driver_sql("UPDATE tasks SET status_manual = 1 WHERE status = 'on_hold'")
+        # create_all skips indexes on tables already present in pre-upgrade databases.
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_issues_project ON issues(project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_details_issue ON crash_details(issue_id, project_key)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_project ON tasks(project_key)")

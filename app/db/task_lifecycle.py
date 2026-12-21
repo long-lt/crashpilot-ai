@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,17 +15,17 @@ from app.db.models import DiscoveryCycleModel, TaskModel
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _parse_iso(value: Any) -> Optional[datetime]:
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
     if not value:
         return None
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
     except Exception:
         return None
 
@@ -168,7 +168,11 @@ def extract_failure_info(
             break
     for att in (det.get("attempts") or [])[-1:]:
         exec_info = att.get("executor") or {}
-        if exec_info.get("error"):
+        if exec_info.get("timeout_sec"):
+            detail_parts.append(f"{exec_info.get('agent')}: hết thời gian sau {exec_info['timeout_sec']}s")
+        elif exec_info.get("exit_code") not in (None, 0):
+            detail_parts.append(f"Executor exit {exec_info['exit_code']}: {str(exec_info.get('stderr_tail') or '')[-260:]}")
+        elif exec_info.get("error"):
             detail_parts.append(str(exec_info["error"]).strip()[:260])
         for chk in att.get("checks") or []:
             if chk.get("passed") is False:
@@ -200,7 +204,7 @@ def map_workflow_status(
     """Ánh xạ về 8 trạng thái chuẩn: TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELLED, BLOCKED, ON_HOLD, REOPENED."""
     raw = str(task.raw_status or "").strip().upper()
     if raw in WORKFLOW_STATUSES:
-        if raw == "BLOCKED" and _is_missing_repo_run(latest_run):
+        if raw == "BLOCKED" and not task.status_manual and _is_missing_repo_run(latest_run):
             return "TODO"
         return raw
     st = str(task.status or "").strip().lower()
@@ -340,9 +344,10 @@ def sync_tasks_for_project(
             if not task.priority_manual:
                 _set_if_changed(task, "priority", prio)
             _set_if_changed(task, "specialist", spec)
-            if task.status != "skipped" or has_newer_run:
+            if has_newer_run or (not task.status_manual and task.status not in {"skipped", "on_hold"}):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
+                _set_if_changed(task, "status_manual", False)
             _set_if_changed(task, "sources_json", json.dumps(src_labels, ensure_ascii=False))
             if c.get("blame_file"):
                 _set_if_changed(task, "blame_file", c.get("blame_file"))
@@ -410,9 +415,10 @@ def sync_tasks_for_project(
         task = by_cluster.get((pk, cid)) or by_dedup.get(dedup_key)
         if task:
             has_newer_run = bool(latest_rid and latest_rid != str(task.latest_run_id or ""))
-            if task.status != "skipped" or has_newer_run:
+            if has_newer_run or (not task.status_manual and task.status not in {"skipped", "on_hold"}):
                 _set_if_changed(task, "status", task_st)
                 _set_if_changed(task, "raw_status", raw_st)
+                _set_if_changed(task, "status_manual", False)
             _set_if_changed(task, "specialist", spec)
             if latest_rid:
                 _set_if_changed(task, "latest_run_id", latest_rid)
@@ -600,9 +606,7 @@ def extract_verification_matrix(run: dict[str, Any], runs_dir: Path = Path("data
     # --- Overall Result ---
     if is_running:
         result = "Running"
-    elif s4 and s4.get("status") == "passed":
-        result = "PASS"
-    elif overall in {"DRY_RUN_VERIFIED", "VERIFIED_READY_FOR_PR", "VERIFIED_NO_CHANGES", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED"}:
+    elif s4 and s4.get("status") == "passed" or overall in {"DRY_RUN_VERIFIED", "VERIFIED_READY_FOR_PR", "VERIFIED_NO_CHANGES", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED"}:
         result = "PASS"
     elif not s4:
         if overall in {"VERIFICATION_FAILED", "VERIFICATION_INSUFFICIENT"}:

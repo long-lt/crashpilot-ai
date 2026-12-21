@@ -1,11 +1,11 @@
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from enum import Enum
 from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class AgentTrack(str, Enum):
@@ -51,6 +51,7 @@ class ConstraintConfig(BaseModel):
     )
     mechanical_checks: list[list[str]] = Field(default_factory=list)
     verify_commands: list[list[str]] = Field(default_factory=list)
+    flutter_acceptance: dict[str, list[str]] = Field(default_factory=dict)
     runtime_verifier: Optional[RuntimeVerifierConfig] = None
     executor_command: Optional[list[str]] = None
     verifier_command: Optional[list[str]] = None
@@ -61,6 +62,43 @@ class ConstraintConfig(BaseModel):
     auto_create_pr: bool = False
     auto_merge: bool = False
     cleanup_on_failure: bool = False
+
+    @classmethod
+    def from_project_config(
+        cls,
+        project_cfg: dict[str, Any] | None,
+        *,
+        repository_path: str | None = None,
+    ) -> "ConstraintConfig":
+        """Khởi tạo ConstraintConfig thống nhất từ cấu hình dự án trong config/projects.yaml."""
+        proj = project_cfg or {}
+        exec_cfg = proj.get("execution") or {}
+        repo = str(
+            repository_path if repository_path is not None else (proj.get("repository_path") or "")
+        ).strip()
+        rv_raw = exec_cfg.get("runtime_verifier")
+        runtime_verifier = (
+            RuntimeVerifierConfig.model_validate(rv_raw) if isinstance(rv_raw, dict) else None
+        )
+        return cls(
+            repository_path=repo,
+            base_branch=str(exec_cfg.get("base_branch") or "main"),
+            dry_run=bool(exec_cfg.get("dry_run", True)),
+            **{
+                key: exec_cfg[key]
+                for key in ("protected_branches", "forbidden_path_patterns")
+                if key in exec_cfg
+            },
+            mechanical_checks=exec_cfg.get("mechanical_checks") or [],
+            verify_commands=exec_cfg.get("verify_commands") or [],
+            runtime_verifier=runtime_verifier,
+            flutter_acceptance=exec_cfg.get("flutter_acceptance") or {},
+            executor_command=exec_cfg.get("executor_command"),
+            verifier_command=exec_cfg.get("verifier_command"),
+            max_retries=int(exec_cfg.get("max_retries", 1)),
+            auto_create_pr=bool(exec_cfg.get("auto_create_pr", False)),
+            auto_merge=bool(exec_cfg.get("auto_merge", False)),
+        )
 
 
 class StepResult(BaseModel):
@@ -86,6 +124,7 @@ class PipelineRunReport(BaseModel):
     current_step: Optional[int] = None
     current_step_name: Optional[str] = None
     steps: list[StepResult] = Field(default_factory=list)
+    flutter_acceptance_results: dict[str, str] = Field(default_factory=dict)
     verification_rounds: list[dict[str, Any]] = Field(default_factory=list)
     artifacts_dir: str
     created_at: datetime = Field(default_factory=utc_now)
