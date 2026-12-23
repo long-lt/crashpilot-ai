@@ -3648,6 +3648,61 @@
       if (state.view === "projects") renderProjectsView();
     }
 
+    function closeRunLiveLogStream() {
+      if (window.__liveLogSource) {
+        try { window.__liveLogSource.close(); } catch { /* ignore */ }
+        window.__liveLogSource = null;
+        window.__liveLogSourceRunId = null;
+      }
+    }
+
+    function connectRunLiveLogStream(runId) {
+      if (!runId || typeof EventSource === "undefined") {
+        if (runId) ensureRunLiveLogLoaded(runId, true);
+        return;
+      }
+      if (window.__liveLogSource && window.__liveLogSourceRunId === runId) return;
+      closeRunLiveLogStream();
+      if (!state.runLiveLogCache) state.runLiveLogCache = new Map();
+      const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/live-log/stream`);
+      window.__liveLogSource = source;
+      window.__liveLogSourceRunId = runId;
+
+      source.addEventListener("log", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          const prev = state.runLiveLogCache.get(runId) || {};
+          const nextText = payload.reset
+            ? String(payload.chunk || "")
+            : String(prev.log_text || "") + String(payload.chunk || "");
+          const trimmed = nextText.length > 60000 ? nextText.slice(-60000) : nextText;
+          state.runLiveLogCache.set(runId, {
+            ...prev,
+            exists: true,
+            log_text: trimmed,
+            loading: false,
+            fetchedAt: Date.now(),
+          });
+          const pre = document.getElementById("live-log-pre");
+          if (pre && pre.dataset.runId === runId) {
+            const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+            pre.textContent = trimmed;
+            if (nearBottom) pre.scrollTop = pre.scrollHeight;
+          }
+        } catch { /* ignore malformed chunk */ }
+      });
+
+      source.addEventListener("done", () => {
+        closeRunLiveLogStream();
+      });
+
+      source.onerror = () => {
+        closeRunLiveLogStream();
+        clearTimeout(window.__liveLogTimer);
+        window.__liveLogTimer = setTimeout(() => ensureRunLiveLogLoaded(runId, true), 3000);
+      };
+    }
+
     async function ensureRunLiveLogLoaded(runId, force = false) {
       if (!runId) return;
       if (!state.runLiveLogCache) state.runLiveLogCache = new Map();
@@ -4624,9 +4679,12 @@
         if (run?.run_id) {
           queueMicrotask(() => ensureRunLiveLogLoaded(run.run_id, false));
           if (isLiveRunning) {
-            clearTimeout(window.__liveLogTimer);
-            window.__liveLogTimer = setTimeout(() => ensureRunLiveLogLoaded(run.run_id, true), 3000);
+            queueMicrotask(() => connectRunLiveLogStream(run.run_id));
+          } else if (window.__liveLogSourceRunId === run.run_id) {
+            closeRunLiveLogStream();
           }
+        } else {
+          closeRunLiveLogStream();
         }
         const liveLog = run?.run_id && state.runLiveLogCache ? state.runLiveLogCache.get(run.run_id) : null;
         tabBodyHtml = `
@@ -4637,11 +4695,11 @@
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
                 <strong>${tr("Nhật ký AI Agent & Lệnh chạy trực tiếp (live.log)", "Live AI Agent & Command Stream (live.log)")}</strong>
                 <div style="display:flex;align-items:center;gap:8px;">
-                  ${isLiveRunning ? `<span class="badge badge-warning">${tr("Tự cập nhật mỗi 3s", "Auto-refreshing 3s")}</span>` : ""}
+                  ${isLiveRunning ? `<span class="badge badge-warning">${tr("Luồng trực tiếp SSE", "Live SSE Stream")}</span>` : ""}
                   ${run?.run_id ? `<button class="btn btn-sm" onclick="ensureRunLiveLogLoaded('${esc(run.run_id)}', true)">${tr("Tải lại log", "Refresh log")}</button>` : ""}
                 </div>
               </div>
-              <pre class="mono" style="margin:0;padding:12px;background:#0f172a;color:#e2e8f0;border-radius:8px;font-size:12px;line-height:1.45;max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(
+              <pre id="live-log-pre" data-run-id="${esc(run?.run_id || "")}" class="mono" style="margin:0;padding:12px;background:#0f172a;color:#e2e8f0;border-radius:8px;font-size:12px;line-height:1.45;max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(
                 liveLog?.log_text
                   ? liveLog.log_text
                   : liveLog?.loading

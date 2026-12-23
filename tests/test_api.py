@@ -651,3 +651,30 @@ def test_global_settings_hardening_renders_and_deletes_path_and_check_rules():
             "project_key": "",
         }
         browser.close()
+
+
+def test_live_log_sse_stream_returns_chunks_and_closes_on_completed_run(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api import server
+
+    runs_dir = tmp_path / "data" / "runs"
+    run_id = "run_sse_demo_20261223T000000Z_abc123"
+    art_dir = runs_dir / run_id
+    art_dir.mkdir(parents=True)
+    (art_dir / "live.log").write_text("line 1\nline 2\n", encoding="utf-8")
+    (art_dir / "report.json").write_text('{"overall_status": "VERIFIED_READY_FOR_PR"}', encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CRASHPILOT_SYNC_INTERVAL_MIN", "0")
+    with TestClient(server.app, base_url="http://localhost", client=("127.0.0.1", 5001)) as client:
+        resp = client.get(f"/api/runs/{run_id}/live-log/stream")
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+        assert "event: log" in resp.text
+        assert "line 1\\nline 2\\n" in resp.text
+        assert "event: done" in resp.text
+        assert "VERIFIED_READY_FOR_PR" in resp.text
+
+        bad = client.get("/api/runs/..%2fetc/live-log/stream")
+        assert bad.status_code in (400, 404)

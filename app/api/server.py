@@ -1,7 +1,5 @@
 import json
 import logging
-import platform as py_platform
-import subprocess
 import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,12 +9,52 @@ from urllib.parse import urlsplit
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
-from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 
-from app.analyzer.source_mapper import build_diagnosis_report
+from app.api.routers.hardening import (
+    add_environment_rule_api,
+    decide_hardening_proposal_api,
+    delete_environment_rule_api,
+    get_environment_rules_api,
+    get_morning_sampling_api,
+    rollback_hardening_change_api,
+    run_ai_morning_sampling_api,
+)
+from app.api.routers.hardening import router as hardening_router
+from app.api.routers.issues import (
+    _find_issue,
+    _issue_counts,
+    diagnose_issue,
+    get_issue_detail,
+    list_issues,
+    list_projects,
+)
+from app.api.routers.issues import router as issues_router
+from app.api.routers.runs_system import (
+    get_context_clusters,
+    get_run_diff_and_brief_api,
+    get_run_live_log_api,
+    inspect_git_branches_api,
+    list_constrained_runs,
+    pick_local_path_api,
+    run_context_collection,
+    stream_run_live_log_api,
+)
+from app.api.routers.runs_system import router as runs_system_router
+from app.api.routers.settings import (
+    _update_agent_settings,
+    delete_project_settings_api,
+    get_agent_settings_api,
+    get_projects_settings_api,
+    get_wakeup_schedule_api,
+    patch_project_settings_api,
+    scan_and_probe_agents_api,
+    update_agent_settings_api,
+    update_wakeup_schedule_api,
+    upsert_project_settings_api,
+)
+from app.api.routers.settings import router as settings_router
 from app.config import project_sources
-from app.config_files import editing_config
 from app.constrained_runner.models import (
     COMPLETED_RUN_STATUSES,
     FAILED_RUN_STATUSES,
@@ -33,7 +71,44 @@ logger = logging.getLogger(__name__)
 _DB_SESSION = Depends(get_db)
 _REQUIRED_BODY = Body(...)
 _OPTIONAL_BODY = Body(default_factory=dict)
-_PATH_PICKER_BODY = Body(default={})
+
+__all__ = [
+    "DASHBOARD_FILE",
+    "_find_issue",
+    "_issue_counts",
+    "_update_agent_settings",
+    "add_environment_rule_api",
+    "app",
+    "decide_hardening_proposal_api",
+    "delete_environment_rule_api",
+    "delete_project_settings_api",
+    "diagnose_issue",
+    "get_agent_settings_api",
+    "get_context_clusters",
+    "get_environment_rules_api",
+    "get_issue_detail",
+    "get_morning_sampling_api",
+    "get_projects_settings_api",
+    "get_run_diff_and_brief_api",
+    "get_run_live_log_api",
+    "get_wakeup_schedule_api",
+    "health_check",
+    "inspect_git_branches_api",
+    "list_constrained_runs",
+    "list_issues",
+    "list_projects",
+    "local_access_only",
+    "patch_project_settings_api",
+    "pick_local_path_api",
+    "rollback_hardening_change_api",
+    "run_ai_morning_sampling_api",
+    "run_context_collection",
+    "scan_and_probe_agents_api",
+    "stream_run_live_log_api",
+    "update_agent_settings_api",
+    "update_wakeup_schedule_api",
+    "upsert_project_settings_api",
+]
 
 DASHBOARD_FILE = Path(__file__).with_name("dashboard.html")
 scheduler = None
@@ -65,6 +140,10 @@ app = FastAPI(
     version="0.4.0",
     lifespan=lifespan,
 )
+app.include_router(issues_router)
+app.include_router(settings_router)
+app.include_router(hardening_router)
+app.include_router(runs_system_router)
 
 
 def _loopback(host: str | None) -> bool:
@@ -130,568 +209,6 @@ def _queue_cycle(project_key=None, cluster_id=None):
     queued = not _active_retry_lock.locked() and scheduler.trigger_now(project_key, cluster_id)
     return {"queued": queued, "reason": None if queued else "already_running",
             "project_key": project_key, "cluster_id": cluster_id}
-
-
-def _issue_counts(db: Session) -> dict[str, int]:
-    rows = current_issues(db).with_entities(
-        IssueModel.project_key, func.count(IssueModel.issue_id)
-    ).group_by(IssueModel.project_key)
-    return dict(rows.all())
-
-
-@app.get("/api/projects")
-def list_projects(db: Session = _DB_SESSION):
-    counts = _issue_counts(db)
-    projects = db.query(ProjectModel).all()
-    return [
-        {
-            "key": p.key,
-            "name": p.name,
-            "firebase_project_id": p.firebase_project_id,
-            "console_url": p.console_url,
-            "repository_path": p.repository_path,
-            "platform": p.platform,
-            "enabled": p.enabled,
-            "last_synced_at": p.last_synced_at.isoformat() if p.last_synced_at else None,
-            "issue_count": counts.get(p.key, 0),
-        }
-        for p in projects
-    ]
-
-
-@app.get("/api/issues")
-def list_issues(
-    project_key: str | None = Query(default=None),
-    issue_type: str | None = Query(default=None),
-    db: Session = _DB_SESSION,
-    platform: str | None = Query(default=None),
-):
-    query = current_issues(db).options(selectinload(IssueModel.details))
-    if project_key:
-        query = query.filter(IssueModel.project_key == project_key)
-    if issue_type:
-        query = query.filter(IssueModel.issue_type == issue_type)
-    if isinstance(platform, str) and platform.strip().lower() not in {"all", ""}:
-        query = query.filter(IssueModel.platform == platform.strip().lower())
-
-    issues = query.order_by(IssueModel.events_count.desc()).all()
-    return [
-        {
-            "issue_id": i.issue_id,
-            "project_key": i.project_key,
-            "firebase_project_id": i.firebase_project_id,
-            "firebase_app_id": i.firebase_app_id,
-            "provider_issue_id": i.provider_issue_id,
-            "identity_status": i.identity_status,
-            "platform": i.platform,
-            "title": i.title,
-            "subtitle": i.subtitle,
-            "issue_type": i.issue_type,
-            "status": i.status,
-            "events_count": i.events_count,
-            "users_count": i.users_count,
-            "issue_url": i.issue_url,
-            "has_details": len(i.details) > 0,
-            "updated_at": i.updated_at.isoformat() if i.updated_at else None,
-        }
-        for i in issues
-    ]
-
-
-def _find_issue(db: Session, issue_id: str, project_key: str | None):
-    query = db.query(IssueModel).filter(IssueModel.issue_id == issue_id)
-    if project_key is not None:
-        query = query.filter(IssueModel.project_key == project_key)
-    matches = query.limit(2).all()
-    if not matches:
-        raise HTTPException(404, "Không tìm thấy issue.")
-    if len(matches) > 1:
-        raise HTTPException(409, "Issue ID trùng giữa các dự án; cần project_key.")
-    return matches[0]
-
-
-@app.get("/api/issues/{issue_id}")
-def get_issue_detail(issue_id: str, db: Session = _DB_SESSION, project_key: str | None = None):
-    issue = _find_issue(db, issue_id, project_key)
-
-    latest_detail = issue.details[-1] if issue.details else None
-    detail_payload = None
-    if latest_detail:
-        detail_payload = {
-            "event_id": latest_detail.event_id,
-            "timestamp": latest_detail.timestamp,
-            "app_version": latest_detail.app_version,
-            "os_version": latest_detail.os_version,
-            "device_model": latest_detail.device_model,
-            "blame_file": latest_detail.blame_file,
-            "blame_line": latest_detail.blame_line,
-            "stack_trace_raw": latest_detail.stack_trace_raw,
-            "frames": json.loads(latest_detail.frames_json) if latest_detail.frames_json else [],
-            "created_at": latest_detail.created_at.isoformat() if latest_detail.created_at else None,
-        }
-
-    return {
-        "issue_id": issue.issue_id,
-        "project_key": issue.project_key,
-        "firebase_project_id": issue.firebase_project_id,
-        "firebase_app_id": issue.firebase_app_id,
-        "provider_issue_id": issue.provider_issue_id,
-        "identity_status": issue.identity_status,
-        "platform": issue.platform,
-        "title": issue.title,
-        "subtitle": issue.subtitle,
-        "issue_type": issue.issue_type,
-        "status": issue.status,
-        "events_count": issue.events_count,
-        "users_count": issue.users_count,
-        "issue_url": issue.issue_url,
-        "updated_at": issue.updated_at.isoformat() if issue.updated_at else None,
-        "latest_detail": detail_payload,
-    }
-
-
-@app.get("/api/issues/{issue_id}/diagnose")
-def diagnose_issue(issue_id: str, db: Session = _DB_SESSION, project_key: str | None = None):
-    issue = _find_issue(db, issue_id, project_key)
-
-    project = db.query(ProjectModel).filter(ProjectModel.key == issue.project_key).first()
-    latest_detail = issue.details[-1] if issue.details else None
-
-    report = build_diagnosis_report(
-        issue_id=issue.issue_id,
-        title=issue.title,
-        subtitle=issue.subtitle,
-        stack_trace=latest_detail.stack_trace_raw if latest_detail else "",
-        blame_file=latest_detail.blame_file if latest_detail else None,
-        blame_line=latest_detail.blame_line if latest_detail else None,
-        repository_path=project.repository_path if project else None,
-        app_version=latest_detail.app_version if latest_detail else None,
-        os_version=latest_detail.os_version if latest_detail else None,
-    )
-    return report.model_dump()
-
-
-@app.get("/api/context/clusters")
-def get_context_clusters():
-    from app.context_collector import EventBufferQueue
-
-    return [c.model_dump(mode="json") for c in EventBufferQueue().load()]
-
-
-@app.post("/api/context/collect")
-def run_context_collection():
-    from app.config import load_projects
-    from app.orchestrator import build_collector_from_projects
-
-    manager, _ = build_collector_from_projects(load_projects())
-    return manager.collect_all().model_dump(mode="json")
-
-
-@app.get("/api/runs")
-def list_constrained_runs():
-    from app.constrained_runner import ConstrainedFourStepRunner
-
-    return [r.model_dump(mode="json") for r in ConstrainedFourStepRunner().list_runs()]
-
-
-@app.get("/api/settings/agents")
-def get_agent_settings_api():
-    from app.constrained_runner.agents import (
-        NEED_LABELS,
-        detect_installed_agents,
-        load_agent_settings,
-    )
-
-    settings = load_agent_settings()
-    return {
-        "enable_agent_execution": settings.enable_agent_execution,
-        "default_agent": settings.default_agent,
-        "routing": settings.routing,
-        "pipeline_steps": {
-            k: [item.model_dump() for item in v]
-            for k, v in settings.pipeline_steps.items()
-        },
-        "need_labels": NEED_LABELS,
-        "agents": detect_installed_agents(settings),
-    }
-
-
-@app.put("/api/settings/agents")
-def update_agent_settings_api(payload: dict = _REQUIRED_BODY):
-    from app.constrained_runner.agents import DEFAULT_AGENTS_CONFIG_PATH
-    with editing_config(DEFAULT_AGENTS_CONFIG_PATH):
-        return _update_agent_settings(payload)
-
-
-def _update_agent_settings(payload):
-    from app.constrained_runner.agents import (
-        PIPELINE_ROUTES,
-        PipelineAgentAssignment,
-        detect_installed_agents,
-        load_agent_settings,
-        save_agent_settings,
-        sync_step_routing,
-    )
-
-    settings = load_agent_settings()
-    valid_ids = set(settings.profiles.keys()) | {"none"}
-
-    if "enable_agent_execution" in payload:
-        if not isinstance(payload["enable_agent_execution"], bool):
-            raise HTTPException(status_code=422, detail="'enable_agent_execution' phải là boolean.")
-        settings.enable_agent_execution = payload["enable_agent_execution"]
-    if "default_agent" in payload:
-        da = str(payload["default_agent"])
-        if da not in valid_ids:
-            raise HTTPException(status_code=400, detail=f"Agent không hợp lệ: {da}")
-        settings.default_agent = da
-    if "routing" in payload and isinstance(payload["routing"], dict):
-        for need, agent_id in payload["routing"].items():
-            aid = str(agent_id)
-            if aid not in valid_ids:
-                raise HTTPException(status_code=400, detail=f"Agent không hợp lệ cho '{need}': {aid}")
-            settings.routing[need] = aid
-        # Đồng bộ ngược sang pipeline_steps để không bị lệch giữa 2 cấu trúc
-        for step_key, routes in PIPELINE_ROUTES.items():
-            for i, item in enumerate(settings.pipeline_steps.get(step_key) or []):
-                route = step_key if len(routes) == 1 and i == 0 else item.track
-                if route and route in payload["routing"]:
-                    item.agent_id = settings.routing[route]
-        sync_step_routing(settings, PIPELINE_ROUTES)
-    if "models" in payload and isinstance(payload["models"], dict):
-        for agent_id, model_val in payload["models"].items():
-            if agent_id in settings.profiles:
-                settings.profiles[agent_id].model = str(model_val or "").strip()
-    if "profiles" in payload and isinstance(payload["profiles"], dict):
-        for agent_id, pdata in payload["profiles"].items():
-            if agent_id in settings.profiles and isinstance(pdata, dict):
-                if "model" in pdata:
-                    settings.profiles[agent_id].model = str(pdata.get("model") or "").strip()
-                if pdata.get("timeout_sec"):
-                    settings.profiles[agent_id].timeout_sec = max(30, int(pdata["timeout_sec"]))
-    if "pipeline_steps" in payload and isinstance(payload["pipeline_steps"], dict):
-        new_steps: dict[str, list[PipelineAgentAssignment]] = {}
-        for step_key, items in payload["pipeline_steps"].items():
-            if step_key not in PIPELINE_ROUTES or not isinstance(items, list):
-                raise HTTPException(status_code=422, detail=f"Bước hoặc danh sách phân công không hợp lệ: {step_key}")
-            parsed: list[PipelineAgentAssignment] = []
-            for item in items:
-                if not isinstance(item, dict):
-                    raise HTTPException(status_code=422, detail=f"Phân công không hợp lệ cho bước '{step_key}'.")
-                aid = str(item.get("agent_id") or "").strip()
-                if aid not in valid_ids:
-                    raise HTTPException(status_code=400, detail=f"Agent không hợp lệ cho bước '{step_key}': {aid}")
-                parsed.append(
-                    PipelineAgentAssignment(
-                        name=str(item.get("name") or f"{aid}-agent").strip() or f"{aid}-agent",
-                        agent_id=aid,
-                        role=str(item.get("role") or "Primary").strip() or "Primary",
-                        description=str(item.get("description") or "").strip(),
-                        model=str(item.get("model") or "").strip(),
-                        track=str(item.get("track")).strip() if item.get("track") else None,
-                    )
-                )
-            new_steps[step_key] = parsed
-        if new_steps:
-            settings.pipeline_steps.update(new_steps)
-            try:
-                sync_step_routing(settings, new_steps, strict=True)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    saved_path = save_agent_settings(settings)
-    return {
-        "saved": True,
-        "path": str(saved_path),
-        "enable_agent_execution": settings.enable_agent_execution,
-        "default_agent": settings.default_agent,
-        "routing": settings.routing,
-        "pipeline_steps": {
-            k: [item.model_dump() for item in v]
-            for k, v in settings.pipeline_steps.items()
-        },
-        "need_labels": {
-            k: v
-            for k, v in __import__("app.constrained_runner.agents", fromlist=["NEED_LABELS"]).NEED_LABELS.items()
-        },
-        "agents": detect_installed_agents(settings),
-    }
-
-
-@app.post("/api/settings/agents/scan")
-def scan_and_probe_agents_api(payload: dict = _OPTIONAL_BODY):
-    """Quét CLI Coding Agents trên máy, kiểm tra hoạt động thực tế (health probe) và danh sách model."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from app.constrained_runner.agents import (
-        NEED_LABELS,
-        detect_installed_agents,
-        load_agent_settings,
-        probe_cli_agent,
-    )
-
-    settings = load_agent_settings()
-    target_id = str(payload.get("agent_id") or "").strip()
-    model_overrides: dict = payload.get("models") if isinstance(payload.get("models"), dict) else {}
-
-    for aid, mval in model_overrides.items():
-        if aid in settings.profiles and mval is not None:
-            settings.profiles[aid].model = str(mval).strip()
-
-    to_probe = (
-        [(target_id, settings.profiles[target_id])]
-        if (target_id and target_id in settings.profiles)
-        else list(settings.profiles.items())
-    )
-
-    def _run_one(item):
-        aid, prof = item
-        override = model_overrides.get(aid) if aid in model_overrides else None
-        return aid, probe_cli_agent(aid, prof, model_override=override)
-
-    with ThreadPoolExecutor(max_workers=max(1, len(to_probe))) as pool:
-        list(pool.map(_run_one, to_probe))
-
-    return {
-        "scanned": True,
-        "enable_agent_execution": settings.enable_agent_execution,
-        "default_agent": settings.default_agent,
-        "routing": settings.routing,
-        "need_labels": NEED_LABELS,
-        "agents": detect_installed_agents(settings, probe=False, force_refresh=True),
-    }
-
-
-@app.get("/api/settings/projects")
-def get_projects_settings_api(db: Session = _DB_SESSION):
-    from app.config import inspect_git_repository, load_all_projects, resolve_crashlytics_backend
-
-    projects = load_all_projects()
-    counts = _issue_counts(db)
-    out = []
-    for p in projects:
-        repo = str(p.get("repository_path") or "")
-        git_info = inspect_git_repository(repo)
-        repo_exists = git_info["repo_exists"]
-        exec_cfg = p.get("execution") or {}
-        file_src = next((s for s in (p.get("sources") or []) if s.get("type") == "file"), None)
-        out.append(
-            {
-                "key": p["key"],
-                "name": p.get("name") or p["key"],
-                "firebase_project_id": p.get("firebase_project_id") or "",
-                "crashlytics_backend": p.get("crashlytics_backend") or "",
-                "effective_crashlytics_backend": resolve_crashlytics_backend(p),
-                "console_url": p.get("console_url") or "",
-                "console_url_ios": p.get("console_url_ios") or "",
-                "console_url_android": p.get("console_url_android") or "",
-                "repository_path": repo,
-                "repo_exists": repo_exists,
-                "is_git": git_info["is_git"],
-                "current_branch": git_info["current_branch"],
-                "git_branches": git_info["branches"],
-                "default_base_branch": git_info["default_base_branch"],
-                "platform": p.get("platform") or "flutter",
-                "enabled": bool(p.get("enabled", True)),
-                "scan_interval_minutes": int(p.get("scan_interval_minutes") or 60),
-                "dry_run": bool(exec_cfg.get("dry_run", True)),
-                "auto_create_pr": bool(exec_cfg.get("auto_create_pr", False)),
-                "auto_merge": bool(exec_cfg.get("auto_merge", False)),
-                "base_branch": str(exec_cfg.get("base_branch") or git_info["default_base_branch"] or "main"),
-                "input_file_path": str(file_src.get("path") or "") if file_src else "",
-                "issue_count": counts.get(p["key"], 0),
-            }
-        )
-    return out
-
-
-@app.post("/api/settings/projects")
-def upsert_project_settings_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
-    from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
-    from app.db.repository import sync_projects
-
-    try:
-        saved = upsert_project_config(payload)
-    except ProjectConfigValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    sync_projects(db, load_all_projects())
-    return {"saved": True, "project": saved}
-
-
-@app.patch("/api/settings/projects/{project_key}")
-def patch_project_settings_api(project_key: str, payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
-    from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
-    from app.db.repository import sync_projects
-
-    try:
-        saved = upsert_project_config({**payload, "key": project_key}, existing_only=True)
-    except ProjectConfigValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    sync_projects(db, load_all_projects())
-    return {"saved": True, "project": saved}
-
-
-@app.delete("/api/settings/projects/{project_key}")
-def delete_project_settings_api(project_key: str, db: Session = _DB_SESSION):
-    from app.config import delete_project_config
-
-    deleted = delete_project_config(project_key)
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án '{project_key}'")
-
-    db_proj = db.query(ProjectModel).filter(ProjectModel.key == project_key).first()
-    if db_proj:
-        db_proj.enabled = False
-        db.commit()
-    return {"deleted": True, "key": project_key}
-
-
-@app.get("/api/settings/wakeup")
-def get_wakeup_schedule_api():
-    from app.wakeup_schedule import get_wakeup_status
-
-    return get_wakeup_status()
-
-
-@app.put("/api/settings/wakeup")
-def update_wakeup_schedule_api(payload: dict = _OPTIONAL_BODY):
-    from app.wakeup_schedule import apply_wakeup_schedule
-
-    try:
-        return apply_wakeup_schedule(payload)
-    except (ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/api/hardening/rules")
-def get_environment_rules_api():
-    from app.hardening import load_environment_rules
-
-    return load_environment_rules().model_dump(mode="json", exclude_none=True)
-
-
-@app.post("/api/hardening/rules")
-def add_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
-    from app.hardening import (
-        CustomAuditRule,
-        DiffRule,
-        add_custom_audit_rule,
-        add_diff_rule,
-        add_extra_mechanical_check,
-        add_forbidden_path_pattern,
-    )
-
-    sess = db if isinstance(db, Session) else None
-    proj_key = str(payload.get("project_key") or "").strip() or None
-    kind = str(payload.get("kind") or "audit_rule").strip().lower()
-    try:
-        if kind in ("audit_rule", "custom_audit_rules"):
-            rule = CustomAuditRule.model_validate({**payload, "project_key": proj_key})
-            return add_custom_audit_rule(rule, db=sess)
-        if kind in ("diff_rule", "forbidden_diff_patterns"):
-            rule = DiffRule(
-                id=str(payload.get("id") or "").strip(),
-                pattern=str(payload.get("pattern") or "").strip(),
-                message=str(payload.get("message") or payload.get("description") or payload.get("id") or "").strip(),
-                project_key=proj_key,
-            )
-            return add_diff_rule(rule, db=sess)
-        if kind in ("forbidden_path", "forbidden_path_patterns"):
-            return add_forbidden_path_pattern(str(payload.get("pattern") or ""), db=sess, project_key=proj_key)
-        if kind in ("extra_check", "extra_mechanical_checks"):
-            return add_extra_mechanical_check(
-                payload.get("command") or payload.get("pattern") or "", db=sess, project_key=proj_key
-            )
-        raise ValueError(f"Loại luật không được hỗ trợ: {kind}")
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Rule không hợp lệ: {exc}") from exc
-
-
-@app.post("/api/hardening/rules/delete")
-def delete_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
-    from app.hardening import delete_environment_rule
-
-    sess = db if isinstance(db, Session) else None
-    proj_key = str(payload.get("project_key") or "").strip() or None
-    kind = str(payload.get("kind") or "").strip()
-    target = payload.get("target")
-    if target is None:
-        target = next((payload[k] for k in ("id", "pattern", "index") if payload.get(k) is not None), None)
-    if not kind or target is None:
-        raise HTTPException(status_code=400, detail="Thiếu thông tin kind hoặc target để xóa luật.")
-    try:
-        result = delete_environment_rule(kind, target, db=sess, project_key=proj_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not result["deleted"]:
-        raise HTTPException(status_code=404, detail="Không tìm thấy luật trong phạm vi đã chọn.")
-    return result
-
-
-@app.get("/api/hardening/sampling")
-def get_morning_sampling_api(
-    limit: int = Query(default=25, ge=1, le=100),
-    project_key: str | None = Query(default=None),
-):
-    from app.hardening import sample_recent_runs
-
-    return sample_recent_runs(limit=limit, project_key=project_key)
-
-
-@app.post("/api/hardening/sampling/ai")
-def run_ai_morning_sampling_api(payload: dict = _OPTIONAL_BODY, db: Session = _DB_SESSION):
-    from app.db.models import TaskModel
-    from app.hardening import propose_rules_with_ai_agent, sync_rule_proposals_to_db
-
-    limit = max(1, min(50, int(payload.get("limit") or 15)))
-    project_key = str(payload.get("project_key") or "").strip() or None
-    res = propose_rules_with_ai_agent(limit=limit, project_key=project_key)
-    if isinstance(db, Session):
-        tasks = db.query(TaskModel).all()
-        t_by_cls = {t.cluster_id: t.task_id for t in tasks}
-        t_by_run = {t.latest_run_id: t.task_id for t in tasks if t.latest_run_id}
-        res["saved_proposals"] = sync_rule_proposals_to_db(
-            db,
-            res.get("proposals") or [],
-            project_key=project_key,
-            task_by_cluster=t_by_cls,
-            task_by_run=t_by_run,
-        )
-    return res
-
-
-@app.post("/api/hardening/proposals/{proposal_id}/decide")
-def decide_hardening_proposal_api(
-    proposal_id: str,
-    payload: dict = _OPTIONAL_BODY,
-    db: Session = _DB_SESSION,
-):
-    from app.hardening import decide_rule_proposal
-
-    decision = str(payload.get("decision") or "approve").strip().lower()
-    scope = str(payload.get("scope") or "global").strip().lower()
-    try:
-        return decide_rule_proposal(db, proposal_id, decision, scope=scope)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/api/hardening/history/{change_id}/rollback")
-def rollback_hardening_change_api(change_id: int, db: Session = _DB_SESSION):
-    from app.hardening import rollback_rule_change
-
-    try:
-        return rollback_rule_change(db, change_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 def _parse_iso_dt(value: str | None) -> datetime | None:
@@ -1829,41 +1346,6 @@ async def execute_task_api(
     return _queue_cycle(pkey or cluster.project_key, cluster.cluster_id)
 
 
-@app.get("/api/runs/{run_id}/diff")
-def get_run_diff_and_brief_api(run_id: str):
-    from app.db.task_lifecycle import read_run_diff_text
-
-    try:
-        diff_info = read_run_diff_text(run_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    runs_root = Path("data/runs").resolve()
-    art_dir = (runs_root / run_id).resolve()
-    if not art_dir.is_relative_to(runs_root) or not art_dir.is_dir():
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy Run '{run_id}'")
-    brief_path = art_dir / "brief.md"
-    brief_md = brief_path.read_text(encoding="utf-8", errors="replace")[:60_000] if brief_path.is_file() else ""
-    return {**diff_info, "brief_markdown": brief_md}
-
-
-@app.get("/api/runs/{run_id}/live-log")
-def get_run_live_log_api(run_id: str, tail_chars: int = Query(default=40000, ge=1000, le=200000)):
-    runs_root = Path("data/runs").resolve()
-    art_dir = (runs_root / run_id).resolve()
-    if not art_dir.is_relative_to(runs_root) or not art_dir.is_dir():
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy Run '{run_id}'")
-    log_file = art_dir / "live.log"
-    if not log_file.is_file():
-        return {"run_id": run_id, "exists": False, "log_text": "", "bytes": 0}
-    raw = log_file.read_text(encoding="utf-8", errors="replace")
-    return {
-        "run_id": run_id,
-        "exists": True,
-        "log_text": raw[-tail_chars:],
-        "bytes": log_file.stat().st_size,
-    }
-
-
 @app.get("/api/projects/{project_key}/verifications")
 def get_project_verifications_api(project_key: str, db: Session = _DB_SESSION):
     bundle = _build_project_lifecycle_bundle(project_key, db)
@@ -1880,48 +1362,6 @@ def get_project_hardening_api(project_key: str, db: Session = _DB_SESSION):
 def get_project_activity_api(project_key: str, db: Session = _DB_SESSION):
     bundle = _build_project_lifecycle_bundle(project_key, db)
     return {"project_key": project_key, "activity": bundle["activity"]}
-
-
-@app.get("/api/system/git-branches")
-def inspect_git_branches_api(repository_path: str = Query(default="")):
-    """Kiểm tra nhánh Git đang đứng (current_branch) và danh sách các nhánh trong repository local."""
-    from app.config import inspect_git_repository
-
-    info = inspect_git_repository(repository_path)
-    return {"repository_path": repository_path, **info}
-
-
-@app.post("/api/system/pick-path")
-def pick_local_path_api(payload: dict = _PATH_PICKER_BODY):
-    """Mở hộp thoại Finder/OS gốc để chọn thư mục Source Code hoặc File đầu vào."""
-    mode = str(payload.get("mode") or "folder").lower()
-    if py_platform.system() != "Darwin":
-        raise HTTPException(status_code=501, detail="Native folder picker hiện hỗ trợ trên macOS. Vui lòng nhập đường dẫn trực tiếp.")
-
-    if mode == "file":
-        script = 'POSIX path of (choose file with prompt "Chọn file dữ liệu đầu vào")'
-    else:
-        script = 'POSIX path of (choose folder with prompt "Chọn thư mục Source Code Local")'
-
-    try:
-        proc = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return {"cancelled": True, "path": None}
-
-    if proc.returncode != 0:
-        err = (proc.stderr or "").strip()
-        if "-128" in err or "User canceled" in err:
-            return {"cancelled": True, "path": None}
-        raise HTTPException(status_code=500, detail=f"Không mở được hộp thoại chọn đường dẫn: {err}")
-
-    selected = (proc.stdout or "").strip().rstrip("/")
-    return {"cancelled": False, "path": selected}
 
 
 @app.post("/api/runs/{cluster_id}/retry")
