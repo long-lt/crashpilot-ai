@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,6 +49,10 @@ from app.context_collector.sources.inbox_source import mark_checklist_done
 from app.hardening import load_environment_rules
 
 logger = logging.getLogger(__name__)
+
+_REPORT_CACHE_LOCK = threading.Lock()
+_REPORT_FILE_CACHE: dict[Path, tuple[int, int, PipelineRunReport]] = {}
+_REPORT_CACHE_MAX_ENTRIES = 2000
 
 
 def forbidden_path(name: str, pattern: str) -> bool:
@@ -662,12 +667,17 @@ class ConstrainedFourStepRunner:
     def _copy_preview(self, source: Path, target: Path, is_git: bool) -> None:
         """Copy working files (including pending edits) into a disposable independent checkout."""
         if is_git:
+            git_env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
             subprocess.run(["git", "clone", "--quiet", "--no-local", "--no-checkout", str(source), str(target)],
                            check=True, capture_output=True)
             subprocess.run(["git", "remote", "remove", "origin"], cwd=target, check=True, capture_output=True, timeout=30)
 
-            names = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
-                                            "--exclude-standard", "--deduplicate"], cwd=source)
+            names = subprocess.check_output(
+                ["git", "-c", "core.excludesFile=/dev/null", "ls-files", "-z", "--cached", "--others",
+                 "--exclude-standard", "--deduplicate"],
+                cwd=source,
+                env=git_env,
+            )
             files = [source / os.fsdecode(name) for name in names.split(b"\0") if name]
             # Node/Dart checks resolve installed packages relative to their working directory.
             for name in ("node_modules", ".dart_tool", "Pods"):
@@ -675,6 +685,7 @@ class ConstrainedFourStepRunner:
                 if deps.is_dir():
                     files.extend([deps, *deps.rglob("*")])
         else:
+            git_env = None
             target.mkdir()
             files = source.rglob("*")
         runs = self.runs_dir.resolve()
@@ -696,7 +707,10 @@ class ConstrainedFourStepRunner:
 
         if is_git:
             # Establish a private baseline including the developer's uncommitted work.
-            subprocess.run(["git", "add", "-A"], cwd=target, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "core.excludesFile=/dev/null", "add", "-A"],
+                cwd=target, env=git_env, check=True, capture_output=True,
+            )
             subprocess.run(["git", "-c", "user.name=CrashPilot Preview", "-c", "user.email=preview@localhost",
                             "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--no-gpg-sign",
                             "-qm", "Preview baseline"], cwd=target, check=True, capture_output=True)
@@ -1339,7 +1353,12 @@ class ConstrainedFourStepRunner:
                 with tempfile.TemporaryDirectory() as temp:
                     env = None
                     if config.dry_run:
-                        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+                        env = {
+                            **os.environ,
+                            "GIT_INDEX_FILE": str(Path(temp) / "index"),
+                            "GIT_CONFIG_GLOBAL": "/dev/null",
+                            "GIT_CONFIG_NOSYSTEM": "1",
+                        }
                         index_path = Path(git("rev-parse", "--path-format=absolute", "--git-path", "index").strip())
                         if index_path.exists():
                             shutil.copyfile(index_path, env["GIT_INDEX_FILE"])
@@ -1770,13 +1789,16 @@ class ConstrainedFourStepRunner:
 
     def _save_report(self, report: PipelineRunReport) -> PipelineRunReport:
         artifacts_dir = self.runs_dir / report.run_id
+        report_path = artifacts_dir / "report.json"
         # Ghi atomic qua file tạm để Dashboard/API không bao giờ đọc phải JSON dở dang
         tmp_path = artifacts_dir / "report.json.tmp"
         tmp_path.write_text(
             json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        tmp_path.replace(artifacts_dir / "report.json")
+        tmp_path.replace(report_path)
+        with _REPORT_CACHE_LOCK:
+            _REPORT_FILE_CACHE.pop(report_path.resolve(), None)
         if self.on_report:
             self.on_report(report)
         return report
@@ -1848,6 +1870,19 @@ class ConstrainedFourStepRunner:
         reports: list[PipelineRunReport] = []
         for report_file in sorted(self.runs_dir.glob("*/report.json"), reverse=True):
             try:
+                st = report_file.stat()
+                cache_key = report_file.resolve()
+                with _REPORT_CACHE_LOCK:
+                    cached = _REPORT_FILE_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and cached[0] == st.st_mtime_ns
+                    and cached[1] == st.st_size
+                    and cached[2].overall_status not in {"RUNNING", "IN_PROGRESS"}
+                ):
+                    reports.append(cached[2].model_copy(deep=True))
+                    continue
+
                 raw = json.loads(report_file.read_text(encoding="utf-8"))
                 report = PipelineRunReport.model_validate(raw)
                 if report.overall_status in {"RUNNING", "IN_PROGRESS"}:
@@ -1867,6 +1902,7 @@ class ConstrainedFourStepRunner:
                                         step.summary = "Tiến trình đã dừng trước khi hoàn tất bước này."
                                 # Observing an interrupted run must preserve its local edits and branch.
                                 self._save_report(report)
+                                st = report_file.stat()
                 # Older releases counted a skipped Live executor as a completed task.
                 if not report.dry_run and report.overall_status == "VERIFIED_NO_CHANGES":
                     execution = next((step for step in report.steps if step.step_number == 3), None)
@@ -1875,6 +1911,16 @@ class ConstrainedFourStepRunner:
                         report.overall_status = "BLOCKED"
                         execution.status = StepStatus.BLOCKED
                         execution.summary = "Lượt Live trước đây đã bỏ qua executor."
+                if report.overall_status not in {"RUNNING", "IN_PROGRESS"}:
+                    with _REPORT_CACHE_LOCK:
+                        if len(_REPORT_FILE_CACHE) >= _REPORT_CACHE_MAX_ENTRIES:
+                            for old_key in list(_REPORT_FILE_CACHE)[: _REPORT_CACHE_MAX_ENTRIES // 2]:
+                                _REPORT_FILE_CACHE.pop(old_key, None)
+                        _REPORT_FILE_CACHE[cache_key] = (
+                            st.st_mtime_ns,
+                            st.st_size,
+                            report.model_copy(deep=True),
+                        )
                 reports.append(report)
             except Exception:
                 logger.debug("Skipping unreadable run report", exc_info=True)

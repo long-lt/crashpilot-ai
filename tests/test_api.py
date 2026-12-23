@@ -566,3 +566,88 @@ def test_retry_task_from_step_rejects_path_traversal(tmp_path, db_session, monke
                 )
             )
         assert exc.value.status_code == 400
+
+
+def test_global_settings_hardening_renders_and_deletes_path_and_check_rules():
+    from urllib.parse import urlsplit
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from app.api import server
+
+    deleted_payloads = []
+    rules_payload = {
+        "forbidden_path_patterns": [".env"],
+        "extra_mechanical_checks": [["dart", "format", "."]],
+        "forbidden_diff_patterns": [],
+        "custom_audit_rules": [],
+        "project_rules": {
+            "demo": {
+                "forbidden_path_patterns": ["ios/Secret.plist"],
+                "extra_mechanical_checks": [],
+            }
+        },
+    }
+    responses = {
+        "/api/dashboard/overview": {
+            "kpis": {},
+            "task_status": {"total": 0},
+            "processing_flow": [],
+            "projects_overview": [],
+            "recent_activity": [],
+            "trend_7d": [],
+            "failed_tasks": [],
+            "workers": {"running": 0, "scheduler": {"enabled": False, "running": False}},
+        },
+        "/api/settings/agents": {
+            "enable_agent_execution": False,
+            "default_agent": "claude",
+            "routing": {},
+            "pipeline_steps": {},
+            "need_labels": {},
+            "agents": [],
+        },
+        "/api/sync/status": {"enabled": False, "running": False},
+        "/api/hardening/rules": rules_payload,
+        "/api/hardening/sampling": {"summary": {}, "proposals": [], "flaw_runs": []},
+    }
+
+    def respond(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/":
+            route.fulfill(content_type="text/html", body=server.DASHBOARD_FILE.read_text())
+        elif url.path == "/api/hardening/rules/delete":
+            deleted_payloads.append(route.request.post_data_json)
+            route.fulfill(json={"deleted": True})
+        else:
+            route.fulfill(json=responses.get(url.path, {}))
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chromium")
+        page = browser.new_page()
+        page.route("**/*", respond)
+        page.goto("http://dashboard.test/")
+        page.locator("#nav-settings").click()
+        page.locator('#settings-subtabs [data-stab="validation"]').click()
+
+        body = page.locator("#settings-body")
+        expect(body).to_contain_text(".env")
+        expect(body).to_contain_text("ios/Secret.plist · demo")
+        expect(body).to_contain_text("dart format .")
+
+        with page.expect_response("**/api/hardening/rules/delete"):
+            body.locator('[data-del-rule="forbidden_path"][data-del-target=".env"]').click()
+        assert deleted_payloads[0] == {
+            "kind": "forbidden_path",
+            "target": ".env",
+            "project_key": "",
+        }
+
+        with page.expect_response("**/api/hardening/rules/delete"):
+            body.locator('[data-del-rule="extra_check"][data-del-target="0"]').click()
+        assert deleted_payloads[1] == {
+            "kind": "extra_check",
+            "target": "0",
+            "project_key": "",
+        }
+        browser.close()

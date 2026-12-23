@@ -1,5 +1,7 @@
 import hashlib
+import os
 import re
+import subprocess
 from pathlib import Path
 
 from app.config import load_projects
@@ -14,6 +16,55 @@ AUDIT_PATTERNS: list[tuple[str, str, re.Pattern[str], set[str]]] = [
     ("empty_catch", "medium", re.compile(r"catch\s*\([^)]*\)\s*\{\s*\}"), {".dart", ".ts", ".tsx", ".js", ".kt", ".java"}),
     ("bare_except", "medium", re.compile(r"^\s*except\s*:\s*$"), {".py"}),
 ]
+
+
+def _iter_repo_files(repo_root: Path) -> list[Path]:
+    """Liệt kê tệp trong repo; ưu tiên `git ls-files` để tôn trọng `.gitignore` và tăng tốc quét."""
+    root = repo_root.resolve()
+    if (root / ".git").exists():
+        try:
+            git_env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+            res = subprocess.run(
+                ["git", "-c", "core.excludesFile=/dev/null", "ls-files", "-z", "--cached", "--others",
+                 "--exclude-standard", "--deduplicate"],
+                cwd=root,
+                env=git_env,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode == 0:
+                files: list[Path] = []
+                for raw in res.stdout.split(b"\0"):
+                    if not raw:
+                        continue
+                    rel = Path(os.fsdecode(raw))
+                    if any(part in IGNORED_DIRS for part in rel.parts):
+                        continue
+                    candidate = root / rel
+                    try:
+                        if candidate.is_file() and candidate.resolve().is_relative_to(root):
+                            files.append(candidate)
+                    except OSError:
+                        continue
+                return files
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    files = []
+    for file_path in root.rglob("*"):
+        try:
+            rel = file_path.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in IGNORED_DIRS for part in rel.parts):
+            continue
+        try:
+            if file_path.is_file() and file_path.resolve().is_relative_to(root):
+                files.append(file_path)
+        except OSError:
+            continue
+    return files
 
 
 class CodeAuditContextSource(ContextSource):
@@ -71,17 +122,15 @@ class CodeAuditContextSource(ContextSource):
         for project_key, repo_root in self._resolve_repos():
             all_patterns = self._effective_patterns(project_key=project_key)
             found = 0
-            for file_path in repo_root.rglob("*"):
+            for file_path in _iter_repo_files(repo_root):
                 if found >= self.max_findings_per_repo:
                     break
-                if any(part in IGNORED_DIRS for part in file_path.parts) or not file_path.is_file():
-                    continue
                 suffix = file_path.suffix.lower()
                 active_rules = [r for r in all_patterns if suffix in r[3]]
                 if not active_rules:
                     continue
 
-                rel_path = str(file_path.relative_to(repo_root))
+                rel_path = str(file_path.resolve().relative_to(repo_root.resolve()))
                 try:
                     lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
                 except OSError:

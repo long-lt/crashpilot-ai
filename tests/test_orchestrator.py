@@ -336,3 +336,76 @@ def test_consecutive_failure_cooldown_prevents_queue_starvation(tmp_path):
     r3, = run_cycle()
     assert r3.cluster_id != r1.cluster_id
     assert r3.overall_status == "VERIFIED_READY_FOR_PR"
+
+
+def test_failed_project_does_not_block_other_projects_in_same_cycle(tmp_path):
+    repos = {}
+    tasks_files = {}
+    for key in ("proj_fail", "proj_ok"):
+        repo = tmp_path / key
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@local", "commit", "--allow-empty", "-m", "init"],
+                       cwd=str(repo), check=True, capture_output=True)
+        repos[key] = repo
+        tfile = tmp_path / f"{key}.md"
+        tfile.write_text(
+            f"- [ ] {key} first\n- [ ] {key} second\n" if key == "proj_fail" else f"- [ ] {key} task\n",
+            encoding="utf-8",
+        )
+        tasks_files[key] = tfile
+
+    fail_exec = tmp_path / "fail_exec.py"
+    fail_exec.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+    ok_exec = tmp_path / "ok_exec.py"
+    ok_exec.write_text("from pathlib import Path; Path('ok.txt').write_text('done')\n", encoding="utf-8")
+
+    projects = [
+        {
+            "key": "proj_fail",
+            "enabled": True,
+            "repository_path": str(repos["proj_fail"]),
+            "sources": [{"type": "file", "path": str(tasks_files["proj_fail"])}],
+            "execution": {
+                "auto_run": True,
+                "dry_run": False,
+                "base_branch": "main",
+                "max_clusters_per_cycle": 5,
+                "max_retries": 0,
+                "executor_command": [sys.executable, str(fail_exec)],
+                "verify_commands": [["git", "diff", "--check"]],
+            },
+        },
+        {
+            "key": "proj_ok",
+            "enabled": True,
+            "repository_path": str(repos["proj_ok"]),
+            "sources": [{"type": "file", "path": str(tasks_files["proj_ok"])}],
+            "execution": {
+                "auto_run": True,
+                "dry_run": False,
+                "base_branch": "main",
+                "max_clusters_per_cycle": 5,
+                "max_retries": 0,
+                "executor_command": [sys.executable, str(ok_exec)],
+                "verify_commands": [["git", "diff", "--check"]],
+            },
+        },
+    ]
+    cfg = tmp_path / "projects.yaml"
+    cfg.write_text(yaml.safe_dump({"projects": projects}), encoding="utf-8")
+
+    summary = asyncio.run(
+        run_autopilot_cycle(
+            projects_file=str(cfg),
+            skip_browser_sync=True,
+            store_path=tmp_path / "clusters.json",
+            runs_dir=tmp_path / "runs",
+        )
+    )
+    by_proj = {}
+    for run in summary.runs:
+        by_proj.setdefault(run.project_key, []).append(run)
+    # proj_fail dừng ở tác vụ đầu tiên (không chạy tác vụ thứ 2), trong khi proj_ok vẫn chạy thành công
+    assert [r.overall_status for r in by_proj["proj_fail"]] == ["FAILED"]
+    assert [r.overall_status for r in by_proj["proj_ok"]] == ["VERIFIED_READY_FOR_PR"]

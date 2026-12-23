@@ -300,9 +300,12 @@ async def run_autopilot_cycle(
     project_map = {p["key"]: p for p in projects}
     per_project_count: dict[str, int] = {}
     skipped_missing_repo_projects: set[str] = set()
+    failed_projects: set[str] = set()
 
     for cluster in collection.clusters:
         if has_target_clusters and cluster.cluster_id not in target_cluster_set:
+            continue
+        if not has_target_clusters and cluster.project_key in failed_projects:
             continue
         proj = project_map.get(cluster.project_key)
         if not proj:
@@ -479,8 +482,11 @@ async def run_autopilot_cycle(
             "DRY_RUN_VERIFIED", "PR_CREATED", "PUSHED_BRANCH", "AUTO_MERGE_REQUESTED", "AUTO_MERGED", "PR_CLOSED",
         }
         if not has_target_clusters and not run_ok:
-            print(f"  ! [{report.project_key}] Dừng chu trình tại {cluster.cluster_id} do tác vụ chưa hoàn thành ({report.overall_status}).")
-            break
+            failed_projects.add(cluster.project_key)
+            print(
+                f"  ! [{report.project_key}] Tạm dừng dự án tại {cluster.cluster_id} "
+                f"do tác vụ chưa hoàn thành ({report.overall_status}); các dự án khác vẫn tiếp tục."
+            )
 
     if (runs or refreshed_merge) and (db_session is not None or default_store):
         from app.db.database import SessionLocal

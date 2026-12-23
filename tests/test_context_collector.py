@@ -256,3 +256,21 @@ def test_file_error_reaches_cycle_exit_code(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as stopped:
         main.main()
     assert stopped.value.code == 3
+
+
+def test_code_audit_respects_gitignore_via_git_ls_files(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    (repo / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    gen = repo / "generated" / "auto.dart"
+    gen.parent.mkdir()
+    gen.write_text("// FIXME: ignored generated file\n", encoding="utf-8")
+    app_file = repo / "lib" / "app.dart"
+    app_file.parent.mkdir()
+    app_file.write_text("// FIXME: real issue in app\n", encoding="utf-8")
+
+    events = CodeAuditContextSource(repo_overrides={"demo": str(repo)}).collect()
+    assert [ev.blame_file for ev in events] == ["lib/app.dart"]

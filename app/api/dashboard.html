@@ -6259,8 +6259,9 @@
         const hRules = state.hardeningRules;
         const auditRules = (hRules.custom_audit_rules || []).filter(r => !r.project_key);
         const diffRules = (hRules.forbidden_diff_patterns || []).filter(r => !r.project_key);
-        const pathRules = Array.isArray(hRules.forbidden_path_patterns) ? hRules.forbidden_path_patterns : [];
-        const extraChecks = Array.isArray(hRules.extra_mechanical_checks) ? hRules.extra_mechanical_checks : [];
+        const repoRuleRows = repositoryRuleRows(hRules);
+        const pathRules = repoRuleRows.filter((r) => r.kind === "forbidden_path");
+        const extraChecks = repoRuleRows.filter((r) => r.kind === "extra_check");
 
         const sSummary = state.morningSampling?.summary || {
           total_sampled: 0,
@@ -6460,7 +6461,7 @@
                   ${pathRules.map((r) => `
                     <span class="badge badge-neutral mono" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;">
                       ${esc(r.label)}${r.projectKey ? ` · ${esc(r.projectKey)}` : ""}
-                      <button type="button" style="border:0;background:transparent;cursor:pointer;color:var(--danger);font-weight:700;padding:0;" data-del-rule="forbidden_path" data-del-target="${esc(r.label)}" data-project-key="${esc(r.projectKey)}" title="Bỏ khóa">×</button>
+                      <button type="button" style="border:0;background:transparent;cursor:pointer;color:var(--danger);font-weight:700;padding:0;" data-del-rule="forbidden_path" data-del-target="${esc(r.target)}" data-project-key="${esc(r.projectKey)}" title="Bỏ khóa">×</button>
                     </span>
                   `).join("")}
                 </div>

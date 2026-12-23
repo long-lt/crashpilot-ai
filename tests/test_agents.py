@@ -170,3 +170,38 @@ def test_fallback_agents_in_pipeline_steps_are_resolved(tmp_path):
 
     ver_chain = resolve_verifier_agents(brief, "diff", settings=settings)
     assert [c.agent_id for c in ver_chain] == ["codex", "claude"]
+
+
+def test_detect_installed_agents_runs_parallel_and_caches_empty_discovery(monkeypatch):
+    import shutil
+
+    from app.constrained_runner import agents
+
+    calls = []
+
+    def fake_profile_query(profile, command, timeout):
+        calls.append(profile.binary)
+        return type("Res", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(agents, "_profile_query", fake_profile_query)
+    agents.AGENT_MODELS_CACHE.pop("empty_cli_test", None)
+    agents._AGENT_MODELS_CACHE_EXPIRY.pop("empty_cli_test", None)
+
+    settings = AgentSettings(
+        profiles={
+            "empty_cli_test": AgentProfile(label="Empty CLI", binary="gemini", args_template=["-p", "{prompt}"]),
+        }
+    )
+    first = detect_installed_agents(settings, probe=False, force_refresh=False)
+    second = detect_installed_agents(settings, probe=False, force_refresh=False)
+    assert first[0]["available_models"] == []
+    assert second[0]["available_models"] == []
+    assert len(calls) == 1
+
+    detect_installed_agents(settings, probe=False, force_refresh=True)
+    assert len(calls) == 2
+
+    # Clean up synthetic cache entry
+    agents.AGENT_MODELS_CACHE.pop("empty_cli_test", None)
+    agents._AGENT_MODELS_CACHE_EXPIRY.pop("empty_cli_test", None)

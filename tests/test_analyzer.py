@@ -64,3 +64,30 @@ def test_source_mapper_rejects_ambiguous_names_globs_and_external_links(tmp_path
         (root / sub / "duplicate.py").touch()
     for name in ("linked.py", "duplicate.py", "*.py"):
         assert find_file_in_repo(root, name) is None
+
+
+def test_source_mapper_disambiguates_duplicate_filenames_using_relative_path(tmp_path):
+    from app.analyzer.source_mapper import find_file_in_repo
+
+    auth_file = tmp_path / "lib" / "features" / "auth" / "view_model.dart"
+    home_file = tmp_path / "lib" / "features" / "home" / "view_model.dart"
+    auth_file.parent.mkdir(parents=True)
+    home_file.parent.mkdir(parents=True)
+    auth_file.write_text("\n".join(f"// line {i}" for i in range(1, 20)), encoding="utf-8")
+    home_file.write_text("\n".join(f"// line {i}" for i in range(1, 20)), encoding="utf-8")
+
+    # Basename trần vẫn bị từ chối vì mơ hồ
+    assert find_file_in_repo(tmp_path, "view_model.dart") is None
+    assert find_file_in_repo(tmp_path, "view_model.dart", relative_hint="package:app/features/auth/view_model.dart") == auth_file
+    assert find_file_in_repo(tmp_path, "view_model.dart", relative_hint="../features/auth/view_model.dart") is None
+
+    report = build_diagnosis_report(
+        issue_id="dup1",
+        title="Null check",
+        subtitle=None,
+        stack_trace="#0 AuthVM.load (package:app/features/auth/view_model.dart:12:4)",
+        repository_path=str(tmp_path),
+    )
+    assert len(report.locations) == 1
+    assert report.locations[0].resolved_path == str(auth_file)
+    assert ">>>    12 | // line 12" in (report.locations[0].snippet or "")

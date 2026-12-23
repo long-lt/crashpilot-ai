@@ -5,6 +5,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,8 +31,12 @@ NEED_LABELS: dict[str, str] = {
     "verify_fix": "Tự sửa khi kiểm tra cơ học / Verifier fail (Self-healing)",
 }
 
+_CACHE_LOCK = threading.Lock()
 AGENT_HEALTH_CACHE: dict[str, dict] = {}
 AGENT_MODELS_CACHE: dict[str, tuple[list[str], str]] = {}
+AGENT_MODELS_CACHE_TTL_SEC = 300.0
+AGENT_MODELS_EMPTY_TTL_SEC = 60.0
+_AGENT_MODELS_CACHE_EXPIRY: dict[str, float] = {}
 
 
 class AgentProfile(BaseModel):
@@ -239,8 +246,12 @@ def discover_agent_models(
     import http.client
     from urllib.parse import urlsplit
 
-    if not force_refresh and agent_id in AGENT_MODELS_CACHE and AGENT_MODELS_CACHE[agent_id][0]:
-        return AGENT_MODELS_CACHE[agent_id]
+    if not force_refresh:
+        with _CACHE_LOCK:
+            cached = AGENT_MODELS_CACHE.get(agent_id)
+            expiry = _AGENT_MODELS_CACHE_EXPIRY.get(agent_id, 0.0)
+            if cached is not None and time.monotonic() < expiry:
+                return list(cached[0]), cached[1]
 
     profile = profile or AgentProfile(label=agent_id, binary=binary)
     home = Path.home()
@@ -367,8 +378,10 @@ def discover_agent_models(
                     except Exception:
                         logger.debug("Cannot read Codex model cache", exc_info=True)
 
-    if models:
+    ttl = AGENT_MODELS_CACHE_TTL_SEC if models else AGENT_MODELS_EMPTY_TTL_SEC
+    with _CACHE_LOCK:
         AGENT_MODELS_CACHE[agent_id] = (list(models), detected_default)
+        _AGENT_MODELS_CACHE_EXPIRY[agent_id] = time.monotonic() + ttl
     return models, detected_default
 
 
@@ -591,8 +604,12 @@ def detect_installed_agents(
     force_refresh: bool = False,
 ) -> list[dict]:
     """Kiểm tra thực tế từng CLI Agent: binary, danh sách model, model đang chọn và trạng thái hoạt động."""
-    out = []
-    for agent_id, profile in settings.profiles.items():
+    items = list(settings.profiles.items())
+    if not items:
+        return []
+
+    def _inspect_one(pair: tuple[str, AgentProfile]) -> dict:
+        agent_id, profile = pair
         resolved = shutil.which(profile.binary)
         available_models, detected_default = discover_agent_models(
             agent_id, profile.binary, resolved, force_refresh=force_refresh, profile=profile
@@ -600,38 +617,38 @@ def detect_installed_agents(
         current_model = (profile.model or "").strip()
         if current_model and current_model not in available_models:
             available_models = [current_model, *available_models]
-        health = (
-            probe_cli_agent(agent_id, profile)
-            if probe
-            else AGENT_HEALTH_CACHE.get(
-                agent_id,
-                {
-                    "status": "installed" if resolved else "not_installed",
-                    "working": None,
-                    "model_tested": current_model or detected_default or "default",
-                    "message": "Đã cài đặt — bấm 'Quét & Kiểm tra Agent' để test kết nối & model."
-                    if resolved
-                    else f"Chưa cài đặt binary '{profile.binary}'.",
-                    "checked_at": None,
-                },
-            )
-        )
-        out.append(
-            {
-                "id": agent_id,
-                "label": profile.label,
-                "binary": profile.binary,
-                "model": current_model,
-                "detected_default_model": detected_default,
-                "available_models": available_models,
-                "installed": resolved is not None,
-                "resolved_path": resolved,
-                "timeout_sec": profile.timeout_sec,
-                "description": profile.description,
-                "health": health,
+        if probe:
+            health = probe_cli_agent(agent_id, profile)
+        else:
+            with _CACHE_LOCK:
+                cached_health = AGENT_HEALTH_CACHE.get(agent_id)
+            health = cached_health or {
+                "status": "installed" if resolved else "not_installed",
+                "working": None,
+                "model_tested": current_model or detected_default or "default",
+                "message": "Đã cài đặt — bấm 'Quét & Kiểm tra Agent' để test kết nối & model."
+                if resolved
+                else f"Chưa cài đặt binary '{profile.binary}'.",
+                "checked_at": None,
             }
-        )
-    return out
+        return {
+            "id": agent_id,
+            "label": profile.label,
+            "binary": profile.binary,
+            "model": current_model,
+            "detected_default_model": detected_default,
+            "available_models": available_models,
+            "installed": resolved is not None,
+            "resolved_path": resolved,
+            "timeout_sec": profile.timeout_sec,
+            "description": profile.description,
+            "health": health,
+        }
+
+    if len(items) == 1:
+        return [_inspect_one(items[0])]
+    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+        return list(pool.map(_inspect_one, items))
 
 
 def build_agent_prompt(brief_path: Path, attempt: int = 1, previous_error: str = "") -> str:

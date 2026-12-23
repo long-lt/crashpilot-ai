@@ -220,13 +220,21 @@ def doctor_cli():
 
     firebase_bin = shutil.which("firebase")
     if firebase_bin:
+        from app.firebase_cli import _firebase_major_version
+
         fb_ver = subprocess.run([firebase_bin, "--version"], capture_output=True, text=True, check=False)
         fb_auth = subprocess.run([firebase_bin, "login:list"], capture_output=True, text=True, check=False)
         fb_user = next(
             (line.strip() for line in fb_auth.stdout.splitlines() if "logged in" in line.lower()),
             "CHƯA ĐĂNG NHẬP (chạy: ./run.sh login)",
         )
-        print(f"  - firebase: v{fb_ver.stdout.strip() or '?'} | {fb_user}")
+        fb_major = _firebase_major_version(firebase_bin)
+        fb_warn = (
+            " (CẢNH BÁO: < v15 sẽ phải fallback chậm qua npx — khuyên nâng cấp: npm install -g firebase-tools@latest)"
+            if fb_major is not None and fb_major < 15
+            else ""
+        )
+        print(f"  - firebase: v{fb_ver.stdout.strip() or '?'} | {fb_user}{fb_warn}")
 
     gh = shutil.which("gh")
     if gh:

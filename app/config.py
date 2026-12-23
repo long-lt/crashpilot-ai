@@ -1,6 +1,7 @@
 import logging
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -11,6 +12,65 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.config_files import editing_config, write_yaml
 
 logger = logging.getLogger(__name__)
+
+_GIT_INSPECT_CACHE_LOCK = threading.Lock()
+_GIT_INSPECT_CACHE: dict[Path, tuple[tuple, dict[str, Any]]] = {}
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _dir_tree_sig(path: Path) -> tuple[int, int]:
+    if not path.is_dir():
+        return (0, 0)
+    count = 0
+    max_mtime = 0
+    try:
+        for entry in path.rglob("*"):
+            count += 1
+            try:
+                mt = entry.stat().st_mtime_ns
+                max_mtime = max(max_mtime, mt)
+            except OSError:
+                continue
+    except OSError:
+        return (count, max_mtime)
+    return (count, max_mtime)
+
+
+def _git_metadata_signature(repo: Path) -> tuple | None:
+    dot_git = repo / ".git"
+    try:
+        if dot_git.is_dir():
+            git_dir = dot_git.resolve()
+            common_dir = git_dir
+        elif dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw.startswith("gitdir:"):
+                return None
+            git_dir = (repo / raw.removeprefix("gitdir:").strip()).resolve()
+            cd_file = git_dir / "commondir"
+            common_dir = (
+                (git_dir / cd_file.read_text(encoding="utf-8", errors="ignore").strip()).resolve()
+                if cd_file.is_file()
+                else git_dir
+            )
+        else:
+            return None
+    except OSError:
+        return None
+
+    return (
+        _file_sig(git_dir / "HEAD"),
+        _file_sig(common_dir / "packed-refs"),
+        _dir_tree_sig(common_dir / "refs" / "heads"),
+        _dir_tree_sig(common_dir / "refs" / "remotes" / "origin"),
+    )
 
 DEFAULT_PROJECTS_FILE = "config/projects.yaml"
 VALID_CRASHLYTICS_BACKENDS = ("firebase_cli", "api", "browser")
@@ -143,6 +203,14 @@ def inspect_git_repository(repository_path: str | Path | None) -> dict[str, Any]
             "default_base_branch": None,
         }
 
+    repo_key = repo.resolve()
+    sig = _git_metadata_signature(repo)
+    if sig is not None:
+        with _GIT_INSPECT_CACHE_LOCK:
+            cached = _GIT_INSPECT_CACHE.get(repo_key)
+        if cached is not None and cached[0] == sig:
+            return {**cached[1], "branches": list(cached[1]["branches"])}
+
     def _git(*args: str) -> str:
         try:
             res = subprocess.run(
@@ -190,13 +258,17 @@ def inspect_git_repository(repository_path: str | Path | None) -> dict[str, Any]
         branches.append(b)
 
     default_base = current or (branches[0] if branches else "main")
-    return {
+    result = {
         "repo_exists": True,
         "is_git": True,
         "current_branch": current,
         "branches": branches,
         "default_base_branch": default_base,
     }
+    if sig is not None:
+        with _GIT_INSPECT_CACHE_LOCK:
+            _GIT_INSPECT_CACHE[repo_key] = (sig, {**result, "branches": list(branches)})
+    return result
 
 
 def get_project_console_urls(project: dict[str, Any]) -> list[tuple[str, str]]:

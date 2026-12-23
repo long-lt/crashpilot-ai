@@ -468,6 +468,29 @@ def test_unborn_preview_uses_dirty_baseline_and_installed_dependencies(tmp_path)
     assert dependency.read_text() == "original"
 
 
+def test_preview_ignores_host_global_gitignore(tmp_path, monkeypatch):
+    excludes = tmp_path / "global_ignore"
+    excludes.write_text(".gitignore\n")
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(f"[core]\n\texcludesFile = {excludes}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    (repo / ".gitignore").write_text("node_modules/\n")
+    dependency = repo / "node_modules" / "fixture"
+    dependency.parent.mkdir()
+    dependency.write_text("original")
+
+    cfg = ConstraintConfig(repository_path=str(repo), mechanical_checks=[[sys.executable, "-c",
+        "from pathlib import Path; p=Path('node_modules/fixture'); assert p.read_text()=='original'; p.write_text('modified')"]])
+    report = ConstrainedFourStepRunner(tmp_path / "runs").run(_sample_cluster(), cfg)
+    assert report.overall_status == "DRY_RUN_VERIFIED"
+    assert report.steps[-1].details["changed_files"] == []
+    assert dependency.read_text() == "original"
+
+
 def test_protected_base_allows_pr_but_never_auto_merges(tmp_path, monkeypatch):
     from app.constrained_runner import pipeline
     from app.constrained_runner.verifier import PrGateOutcome
