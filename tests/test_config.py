@@ -138,3 +138,42 @@ def test_inspect_git_repository_detects_checked_out_and_all_branches(tmp_path):
             {"key": "my_proj", "repository_path": str(repo), "base_branch": "non_existent_branch"},
             path=cfg,
         )
+
+
+def test_inspect_git_repository_cache_hits_and_invalidates_on_new_branch(tmp_path, monkeypatch):
+    import subprocess
+
+    from app import config
+
+    repo = tmp_path / "repo_cache"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo), check=True)
+    (repo / "README.md").write_text("# Cache\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    first = config.inspect_git_repository(str(repo))
+    assert first["current_branch"] == "main"
+    assert first["branches"] == ["main"]
+
+    # Lần 2 không được gọi lại subprocess.run nhờ cache signature
+    orig_run = subprocess.run
+    calls = []
+
+    def tracking_run(*args, **kwargs):
+        calls.append(args[0])
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", tracking_run)
+    second = config.inspect_git_repository(str(repo))
+    assert second == first
+    assert calls == []
+
+    # Tạo nhánh mới -> signature đổi -> cache tự vô hiệu hóa và đọc được nhánh mới
+    monkeypatch.setattr(subprocess, "run", orig_run)
+    orig_run(["git", "checkout", "-b", "feat/cache-test"], cwd=str(repo), check=True, capture_output=True)
+    third = config.inspect_git_repository(str(repo))
+    assert third["current_branch"] == "feat/cache-test"
+    assert set(third["branches"]) == {"main", "feat/cache-test"}

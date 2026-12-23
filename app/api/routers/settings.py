@@ -5,6 +5,13 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.routers.issues import _issue_counts
+from app.api.schemas import (
+    AgentScanRequest,
+    AgentSettingsUpdate,
+    ProjectUpsertRequest,
+    WakeupScheduleRequest,
+    as_dict,
+)
 from app.config_files import editing_config
 from app.db.database import get_db
 from app.db.models import ProjectModel
@@ -38,10 +45,10 @@ def get_agent_settings_api():
 
 
 @router.put("/api/settings/agents")
-def update_agent_settings_api(payload: dict = _REQUIRED_BODY):
+def update_agent_settings_api(payload: AgentSettingsUpdate = _REQUIRED_BODY):
     from app.constrained_runner.agents import DEFAULT_AGENTS_CONFIG_PATH
     with editing_config(DEFAULT_AGENTS_CONFIG_PATH):
-        return _update_agent_settings(payload)
+        return _update_agent_settings(as_dict(payload))
 
 
 def _update_agent_settings(payload):
@@ -138,7 +145,7 @@ def _update_agent_settings(payload):
 
 
 @router.post("/api/settings/agents/scan")
-def scan_and_probe_agents_api(payload: dict = _OPTIONAL_BODY):
+def scan_and_probe_agents_api(payload: AgentScanRequest = _OPTIONAL_BODY):
     """Quét CLI Coding Agents trên máy, kiểm tra hoạt động thực tế (health probe) và danh sách model."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -149,9 +156,10 @@ def scan_and_probe_agents_api(payload: dict = _OPTIONAL_BODY):
         probe_cli_agent,
     )
 
+    data = as_dict(payload)
     settings = load_agent_settings()
-    target_id = str(payload.get("agent_id") or "").strip()
-    model_overrides: dict = payload.get("models") if isinstance(payload.get("models"), dict) else {}
+    target_id = str(data.get("agent_id") or "").strip()
+    model_overrides: dict = data.get("models") if isinstance(data.get("models"), dict) else {}
 
     for aid, mval in model_overrides.items():
         if aid in settings.profiles and mval is not None:
@@ -225,12 +233,12 @@ def get_projects_settings_api(db: Session = _DB_SESSION):
 
 
 @router.post("/api/settings/projects")
-def upsert_project_settings_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
+def upsert_project_settings_api(payload: ProjectUpsertRequest = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
     try:
-        saved = upsert_project_config(payload)
+        saved = upsert_project_config(as_dict(payload))
     except ProjectConfigValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
@@ -241,12 +249,16 @@ def upsert_project_settings_api(payload: dict = _REQUIRED_BODY, db: Session = _D
 
 
 @router.patch("/api/settings/projects/{project_key}")
-def patch_project_settings_api(project_key: str, payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
+def patch_project_settings_api(
+    project_key: str,
+    payload: ProjectUpsertRequest = _REQUIRED_BODY,
+    db: Session = _DB_SESSION,
+):
     from app.config import ProjectConfigValidationError, load_all_projects, upsert_project_config
     from app.db.repository import sync_projects
 
     try:
-        saved = upsert_project_config({**payload, "key": project_key}, existing_only=True)
+        saved = upsert_project_config({**as_dict(payload), "key": project_key}, existing_only=True)
     except ProjectConfigValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError as exc:
@@ -281,10 +293,10 @@ def get_wakeup_schedule_api():
 
 
 @router.put("/api/settings/wakeup")
-def update_wakeup_schedule_api(payload: dict = _OPTIONAL_BODY):
+def update_wakeup_schedule_api(payload: WakeupScheduleRequest = _OPTIONAL_BODY):
     from app.wakeup_schedule import apply_wakeup_schedule
 
     try:
-        return apply_wakeup_schedule(payload)
+        return apply_wakeup_schedule(as_dict(payload))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

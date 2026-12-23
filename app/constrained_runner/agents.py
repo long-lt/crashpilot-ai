@@ -36,7 +36,55 @@ AGENT_HEALTH_CACHE: dict[str, dict] = {}
 AGENT_MODELS_CACHE: dict[str, tuple[list[str], str]] = {}
 AGENT_MODELS_CACHE_TTL_SEC = 300.0
 AGENT_MODELS_EMPTY_TTL_SEC = 60.0
+AGENT_MODELS_DISK_CACHE_PATH = Path("data/cache/agent_models.json")
 _AGENT_MODELS_CACHE_EXPIRY: dict[str, float] = {}
+
+
+def _load_models_disk_cache(agent_id: str) -> tuple[list[str], str] | None:
+    if os.environ.get("CRASHPILOT_DISABLE_MODEL_DISK_CACHE") == "1":
+        return None
+    try:
+        if not AGENT_MODELS_DISK_CACHE_PATH.is_file():
+            return None
+        raw = json.loads(AGENT_MODELS_DISK_CACHE_PATH.read_text(encoding="utf-8"))
+        entry = raw.get(agent_id) if isinstance(raw, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        expires_at = float(entry.get("expires_at") or 0.0)
+        models = entry.get("models")
+        if time.time() < expires_at and isinstance(models, list) and models:
+            return [str(m) for m in models], str(entry.get("default") or "")
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _save_models_disk_cache(agent_id: str, models: list[str], detected_default: str, ttl: float) -> None:
+    if not models or os.environ.get("CRASHPILOT_DISABLE_MODEL_DISK_CACHE") == "1":
+        return
+    try:
+        AGENT_MODELS_DISK_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict = {}
+        if AGENT_MODELS_DISK_CACHE_PATH.is_file():
+            try:
+                existing = json.loads(AGENT_MODELS_DISK_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    payload = existing
+            except (OSError, ValueError):
+                payload = {}
+        payload[agent_id] = {
+            "models": list(models),
+            "default": detected_default,
+            "expires_at": time.time() + ttl,
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=AGENT_MODELS_DISK_CACHE_PATH.parent, delete=False
+        ) as tmp:
+            json.dump(payload, tmp, ensure_ascii=False, indent=2)
+            tmp_path = Path(tmp.name)
+        tmp_path.replace(AGENT_MODELS_DISK_CACHE_PATH)
+    except OSError:
+        logger.debug("Cannot persist agent model cache", exc_info=True)
 
 
 class AgentProfile(BaseModel):
@@ -252,6 +300,12 @@ def discover_agent_models(
             expiry = _AGENT_MODELS_CACHE_EXPIRY.get(agent_id, 0.0)
             if cached is not None and time.monotonic() < expiry:
                 return list(cached[0]), cached[1]
+        disk_cached = _load_models_disk_cache(agent_id)
+        if disk_cached is not None:
+            with _CACHE_LOCK:
+                AGENT_MODELS_CACHE[agent_id] = (list(disk_cached[0]), disk_cached[1])
+                _AGENT_MODELS_CACHE_EXPIRY[agent_id] = time.monotonic() + AGENT_MODELS_CACHE_TTL_SEC
+            return list(disk_cached[0]), disk_cached[1]
 
     profile = profile or AgentProfile(label=agent_id, binary=binary)
     home = Path.home()
@@ -382,6 +436,8 @@ def discover_agent_models(
     with _CACHE_LOCK:
         AGENT_MODELS_CACHE[agent_id] = (list(models), detected_default)
         _AGENT_MODELS_CACHE_EXPIRY[agent_id] = time.monotonic() + ttl
+    if models:
+        _save_models_disk_cache(agent_id, models, detected_default, ttl)
     return models, detected_default
 
 

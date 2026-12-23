@@ -592,3 +592,46 @@ def test_failed_run_preserves_worktree_and_allows_resume_step(tmp_path):
     )
     assert resumed.run_id == report.run_id
     assert resumed.steps[2].status == StepStatus.PASSED
+
+
+def test_list_runs_cache_hits_and_invalidates_on_file_update(tmp_path, monkeypatch):
+    import json
+
+    from app.constrained_runner import report_store
+
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "run_cache_test_1"
+    run_dir.mkdir(parents=True)
+    report_file = run_dir / "report.json"
+    base = {
+        "run_id": "run_cache_test_1",
+        "cluster_id": "cls_cache",
+        "project_key": "demo",
+        "track": "bug_fix",
+        "repository_path": str(tmp_path),
+        "overall_status": "DRY_RUN_VERIFIED",
+        "artifacts_dir": str(run_dir),
+    }
+    report_file.write_text(json.dumps(base), encoding="utf-8")
+
+    runner = ConstrainedFourStepRunner(runs_dir=runs_dir)
+    first = runner.list_runs()
+    assert len(first) == 1 and first[0].overall_status == "DRY_RUN_VERIFIED"
+
+    # Lần 2 dùng cache (không gọi lại json.loads)
+    orig_loads = json.loads
+    monkeypatch.setattr(json, "loads", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should hit cache")))
+    second = runner.list_runs()
+    assert len(second) == 1 and second[0].run_id == "run_cache_test_1"
+
+    # Sửa nội dung & mtime -> cache tự vô hiệu hóa và đọc giá trị mới
+    monkeypatch.setattr(json, "loads", orig_loads)
+    updated = {**base, "overall_status": "PR_CREATED", "pr_url": "https://github.com/org/repo/pull/1"}
+    report_file.write_text(json.dumps(updated), encoding="utf-8")
+    third = runner.list_runs()
+    assert third[0].overall_status == "PR_CREATED"
+    assert third[0].pr_url == "https://github.com/org/repo/pull/1"
+
+    # Cleanup synthetic cache entry
+    with report_store._REPORT_CACHE_LOCK:
+        report_store._REPORT_FILE_CACHE.pop(report_file.resolve(), None)

@@ -12,8 +12,10 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from app.api.schemas import PickPathRequest, as_dict
+
 router = APIRouter()
-_PATH_PICKER_BODY = Body(default={})
+_PATH_PICKER_BODY = Body(default_factory=dict)
 
 
 def _resolve_run_dir(run_id: str, runs_dir: Path | None = None) -> Path:
@@ -157,6 +159,71 @@ async def stream_run_live_log_api(
     )
 
 
+@router.get("/api/runs/{run_id}/status/stream")
+async def stream_run_status_api(run_id: str, request: Request):
+    """Stream report.json status transitions over SSE and close when the run finishes."""
+    art_dir = _resolve_run_dir(run_id)
+    report_file = art_dir / "report.json"
+
+    def _sse(event: str, payload: dict) -> str:
+        return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def _read_snapshot() -> tuple[int, dict | None]:
+        if not report_file.is_file():
+            return 0, None
+        try:
+            st = report_file.stat()
+            raw = json.loads(report_file.read_text(encoding="utf-8"))
+            snap = {
+                "run_id": run_id,
+                "overall_status": str(raw.get("overall_status") or "").upper(),
+                "current_step": raw.get("current_step"),
+                "current_step_name": raw.get("current_step_name"),
+                "steps": [
+                    {
+                        "step_number": s.get("step_number"),
+                        "name": s.get("name"),
+                        "status": s.get("status"),
+                        "summary": s.get("summary"),
+                    }
+                    for s in (raw.get("steps") or [])
+                ],
+            }
+            return st.st_mtime_ns, snap
+        except (OSError, ValueError):
+            return 0, None
+
+    async def event_gen():
+        last_mtime, snap = _read_snapshot()
+        if snap is not None:
+            yield _sse("status", snap)
+            if snap["overall_status"] and snap["overall_status"] not in {"RUNNING", "IN_PROGRESS"}:
+                yield _sse("done", {"status": snap["overall_status"]})
+                return
+
+        deadline = time.monotonic() + 300.0
+        while time.monotonic() < deadline:
+            if await request.is_disconnected():
+                return
+            await asyncio.sleep(0.5)
+            mtime, snap = _read_snapshot()
+            if snap is None:
+                continue
+            if mtime != last_mtime:
+                last_mtime = mtime
+                yield _sse("status", snap)
+            if snap["overall_status"] and snap["overall_status"] not in {"RUNNING", "IN_PROGRESS"}:
+                yield _sse("done", {"status": snap["overall_status"]})
+                return
+        yield _sse("done", {"status": _read_report_status(art_dir) or "TIMEOUT"})
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.get("/api/system/git-branches")
 def inspect_git_branches_api(repository_path: str = Query(default="")):
     """Kiểm tra nhánh Git đang đứng (current_branch) và danh sách các nhánh trong repository local."""
@@ -167,9 +234,9 @@ def inspect_git_branches_api(repository_path: str = Query(default="")):
 
 
 @router.post("/api/system/pick-path")
-def pick_local_path_api(payload: dict = _PATH_PICKER_BODY):
+def pick_local_path_api(payload: PickPathRequest = _PATH_PICKER_BODY):
     """Mở hộp thoại Finder/OS gốc để chọn thư mục Source Code hoặc File đầu vào."""
-    mode = str(payload.get("mode") or "folder").lower()
+    mode = str(as_dict(payload).get("mode") or "folder").lower()
     if py_platform.system() != "Darwin":
         raise HTTPException(
             status_code=501,

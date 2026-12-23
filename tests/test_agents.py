@@ -205,3 +205,17 @@ def test_detect_installed_agents_runs_parallel_and_caches_empty_discovery(monkey
     # Clean up synthetic cache entry
     agents.AGENT_MODELS_CACHE.pop("empty_cli_test", None)
     agents._AGENT_MODELS_CACHE_EXPIRY.pop("empty_cli_test", None)
+
+
+def test_agent_model_disk_cache_roundtrip(tmp_path, monkeypatch):
+    from app.constrained_runner import agents
+
+    disk_cache = tmp_path / "agent_models.json"
+    monkeypatch.delenv("CRASHPILOT_DISABLE_MODEL_DISK_CACHE", raising=False)
+    monkeypatch.setattr(agents, "AGENT_MODELS_DISK_CACHE_PATH", disk_cache)
+
+    agents._save_models_disk_cache("disk_agent", ["model-a", "model-b"], "model-a", 300.0)
+    assert disk_cache.is_file()
+    loaded = agents._load_models_disk_cache("disk_agent")
+    assert loaded == (["model-a", "model-b"], "model-a")
+    assert agents._load_models_disk_cache("missing_agent") is None

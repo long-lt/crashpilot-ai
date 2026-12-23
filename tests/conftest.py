@@ -10,3 +10,4 @@ def _isolate_agent_settings_config(tmp_path, monkeypatch):
     default_settings = agents_mod.AgentSettings(enable_agent_execution=False)
     agents_mod.save_agent_settings(default_settings, isolated_agents_yaml)
     monkeypatch.setattr(agents_mod, "DEFAULT_AGENTS_CONFIG_PATH", isolated_agents_yaml)
+    monkeypatch.setenv("CRASHPILOT_DISABLE_MODEL_DISK_CACHE", "1")

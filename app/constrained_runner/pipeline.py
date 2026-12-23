@@ -22,6 +22,11 @@ from app.constrained_runner.agents import (
     resolve_agents_for_need,
     resolve_step_agents,
 )
+from app.constrained_runner.delivery import (
+    finish_checklist_report,
+    refresh_requested_merge_report,
+    resume_delivery_report,
+)
 from app.constrained_runner.flutter_checks import sqlite_preflight
 from app.constrained_runner.isolation import run_agent
 from app.constrained_runner.models import (
@@ -40,7 +45,6 @@ from app.constrained_runner.report_store import (
 )
 from app.constrained_runner.runtime_verifier import run_runtime_verifier
 from app.constrained_runner.verifier import (
-    PrGateOutcome,
     commit_push_and_create_pr,
     detect_independent_verify_checks,
     observed_pr_state,
@@ -1497,64 +1501,30 @@ class ConstrainedFourStepRunner:
         )
 
     def resume_delivery(self, cluster: EventCluster, report: PipelineRunReport, auto_merge: bool) -> PipelineRunReport:
-        step = report.steps[-1]
-        delivery = dict(step.details["delivery"])
-        # Resuming must never expand the merge permission granted during verification.
-        delivery["auto_merge"] = auto_merge and delivery["auto_merge"]
-        checkout = Path(report.steps[0].details["repo_root"])
-        outcome = commit_push_and_create_pr(checkout, report.branch_name, pr_body_path=Path(step.details["pr_body_path"]),
-                                            auto_create_pr=True, previous=PrGateOutcome(**step.details["pr"]), **delivery)
-        step.details["pr"] = outcome.model_dump()
-        report.pr_url = outcome.pr_url
-        if outcome.error:
-            report.overall_status = "PR_MERGE_FAILED" if outcome.pr_created else "PR_CREATE_FAILED"
-            step.summary = outcome.error
-        else:
-            status = ("AUTO_MERGED" if outcome.merged else "AUTO_MERGE_REQUESTED" if outcome.auto_merge_requested
-                      else "PR_CREATED" if outcome.pr_created else "PUSHED_BRANCH")
-            report.overall_status = status
-            step.details["final_status"] = status
-            step.status = StepStatus.PASSED
-            step.summary = status
-            subprocess.run(["git", "worktree", "remove", str(checkout)], check=False, cwd=report.repository_path, capture_output=True)
-            if any(event.checklist_item for event in cluster.events):
-                step.details["processing_status"] = status
-                report.overall_status = "CHECKLIST_UPDATE_PENDING"
-                self._save_report(report)
-                return self.finish_checklist(cluster, report)
-        return self._save_report(report)
+        return resume_delivery_report(
+            cluster,
+            report,
+            auto_merge,
+            save_fn=self._save_report,
+            commit_push_fn=commit_push_and_create_pr,
+            mark_checklist_fn=mark_checklist_done,
+        )
 
     def refresh_requested_merge(self, report: PipelineRunReport) -> None:
-        gh = shutil.which("gh")
-        if not gh or not report.pr_url or not report.steps:
-            return
-        state = observed_pr_state(gh, Path(report.repository_path).expanduser(), report.pr_url)
-        if state not in {"MERGED", "CLOSED"}:
-            return
-        merged = state == "MERGED"
-        report.overall_status = "AUTO_MERGED" if merged else "PR_CLOSED"
-        step = report.steps[-1]
-        step.details.setdefault("pr", {})["merged"] = merged
-        step.details["final_status"] = report.overall_status
-        step.status = StepStatus.PASSED if merged else StepStatus.BLOCKED
-        step.summary = "PR đã được merge." if merged else "PR đã đóng mà chưa merge."
-        self._save_report(report)
+        refresh_requested_merge_report(
+            report,
+            save_fn=self._save_report,
+            which_fn=shutil.which,
+            observed_state_fn=observed_pr_state,
+        )
 
     def finish_checklist(self, cluster: EventCluster, report: PipelineRunReport) -> PipelineRunReport:
-        step = report.steps[-1]
-        try:
-            for event in cluster.events:
-                if event.checklist_item is not None:
-                    mark_checklist_done(event.checklist_item, event.body)
-        except (OSError, ValueError) as exc:
-            report.overall_status = "CHECKLIST_UPDATE_FAILED"
-            step.status = StepStatus.FAILED
-            step.summary = f"Đã xử lý task nhưng chưa cập nhật được checklist: {exc}"
-        else:
-            report.overall_status = step.details["processing_status"]
-            step.status = StepStatus.PASSED
-            step.summary = f"{report.overall_status} — đã đánh dấu hoàn thành trong checklist."
-        return self._save_report(report)
+        return finish_checklist_report(
+            cluster,
+            report,
+            save_fn=self._save_report,
+            mark_checklist_fn=mark_checklist_done,
+        )
 
     def _write_report(
         self,

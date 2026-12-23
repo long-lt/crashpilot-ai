@@ -4,6 +4,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.api.schemas import (
+    HardeningProposalDecisionRequest,
+    HardeningRuleAddRequest,
+    HardeningRuleDeleteRequest,
+    HardeningSamplingAIRequest,
+    as_dict,
+)
 from app.db.database import get_db
 
 router = APIRouter()
@@ -20,7 +27,7 @@ def get_environment_rules_api():
 
 
 @router.post("/api/hardening/rules")
-def add_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
+def add_environment_rule_api(payload: HardeningRuleAddRequest = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.hardening import (
         CustomAuditRule,
         DiffRule,
@@ -30,26 +37,27 @@ def add_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_S
         add_forbidden_path_pattern,
     )
 
+    data = as_dict(payload)
     sess = db if isinstance(db, Session) else None
-    proj_key = str(payload.get("project_key") or "").strip() or None
-    kind = str(payload.get("kind") or "audit_rule").strip().lower()
+    proj_key = str(data.get("project_key") or "").strip() or None
+    kind = str(data.get("kind") or "audit_rule").strip().lower()
     try:
         if kind in ("audit_rule", "custom_audit_rules"):
-            rule = CustomAuditRule.model_validate({**payload, "project_key": proj_key})
+            rule = CustomAuditRule.model_validate({**data, "project_key": proj_key})
             return add_custom_audit_rule(rule, db=sess)
         if kind in ("diff_rule", "forbidden_diff_patterns"):
             rule = DiffRule(
-                id=str(payload.get("id") or "").strip(),
-                pattern=str(payload.get("pattern") or "").strip(),
-                message=str(payload.get("message") or payload.get("description") or payload.get("id") or "").strip(),
+                id=str(data.get("id") or "").strip(),
+                pattern=str(data.get("pattern") or "").strip(),
+                message=str(data.get("message") or data.get("description") or data.get("id") or "").strip(),
                 project_key=proj_key,
             )
             return add_diff_rule(rule, db=sess)
         if kind in ("forbidden_path", "forbidden_path_patterns"):
-            return add_forbidden_path_pattern(str(payload.get("pattern") or ""), db=sess, project_key=proj_key)
+            return add_forbidden_path_pattern(str(data.get("pattern") or ""), db=sess, project_key=proj_key)
         if kind in ("extra_check", "extra_mechanical_checks"):
             return add_extra_mechanical_check(
-                payload.get("command") or payload.get("pattern") or "", db=sess, project_key=proj_key
+                data.get("command") or data.get("pattern") or "", db=sess, project_key=proj_key
             )
         raise ValueError(f"Loại luật không được hỗ trợ: {kind}")
     except Exception as exc:
@@ -57,15 +65,16 @@ def add_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_S
 
 
 @router.post("/api/hardening/rules/delete")
-def delete_environment_rule_api(payload: dict = _REQUIRED_BODY, db: Session = _DB_SESSION):
+def delete_environment_rule_api(payload: HardeningRuleDeleteRequest = _REQUIRED_BODY, db: Session = _DB_SESSION):
     from app.hardening import delete_environment_rule
 
+    data = as_dict(payload)
     sess = db if isinstance(db, Session) else None
-    proj_key = str(payload.get("project_key") or "").strip() or None
-    kind = str(payload.get("kind") or "").strip()
-    target = payload.get("target")
+    proj_key = str(data.get("project_key") or "").strip() or None
+    kind = str(data.get("kind") or "").strip()
+    target = data.get("target")
     if target is None:
-        target = next((payload[k] for k in ("id", "pattern", "index") if payload.get(k) is not None), None)
+        target = next((data[k] for k in ("id", "pattern", "index") if data.get(k) is not None), None)
     if not kind or target is None:
         raise HTTPException(status_code=400, detail="Thiếu thông tin kind hoặc target để xóa luật.")
     try:
@@ -88,12 +97,13 @@ def get_morning_sampling_api(
 
 
 @router.post("/api/hardening/sampling/ai")
-def run_ai_morning_sampling_api(payload: dict = _OPTIONAL_BODY, db: Session = _DB_SESSION):
+def run_ai_morning_sampling_api(payload: HardeningSamplingAIRequest = _OPTIONAL_BODY, db: Session = _DB_SESSION):
     from app.db.models import TaskModel
     from app.hardening import propose_rules_with_ai_agent, sync_rule_proposals_to_db
 
-    limit = max(1, min(50, int(payload.get("limit") or 15)))
-    project_key = str(payload.get("project_key") or "").strip() or None
+    data = as_dict(payload)
+    limit = max(1, min(50, int(data.get("limit") or 15)))
+    project_key = str(data.get("project_key") or "").strip() or None
     res = propose_rules_with_ai_agent(limit=limit, project_key=project_key)
     if isinstance(db, Session):
         tasks = db.query(TaskModel).all()
@@ -112,13 +122,14 @@ def run_ai_morning_sampling_api(payload: dict = _OPTIONAL_BODY, db: Session = _D
 @router.post("/api/hardening/proposals/{proposal_id}/decide")
 def decide_hardening_proposal_api(
     proposal_id: str,
-    payload: dict = _OPTIONAL_BODY,
+    payload: HardeningProposalDecisionRequest = _OPTIONAL_BODY,
     db: Session = _DB_SESSION,
 ):
     from app.hardening import decide_rule_proposal
 
-    decision = str(payload.get("decision") or "approve").strip().lower()
-    scope = str(payload.get("scope") or "global").strip().lower()
+    data = as_dict(payload)
+    decision = str(data.get("decision") or "approve").strip().lower()
+    scope = str(data.get("scope") or "global").strip().lower()
     try:
         return decide_rule_proposal(db, proposal_id, decision, scope=scope)
     except ValueError as exc:

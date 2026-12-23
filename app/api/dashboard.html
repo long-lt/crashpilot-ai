@@ -5044,7 +5044,7 @@
           view.__autoFollowedTaskId !== activeRunningTask.id
         ) {
           view.taskId = activeRunningTask.id;
-          view.runId = activeRunningTask.latest_run_id || null;
+          view.runId = null;
           view.__autoFollowedTaskId = activeRunningTask.id;
         }
         if (!view.taskId || !filteredTasks.some((task) => task.id === view.taskId)) {

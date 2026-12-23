@@ -678,3 +678,188 @@ def test_live_log_sse_stream_returns_chunks_and_closes_on_completed_run(tmp_path
 
         bad = client.get("/api/runs/..%2fetc/live-log/stream")
         assert bad.status_code in (400, 404)
+
+
+def test_live_log_sse_stream_tails_running_run_until_done(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from app.api import server
+
+    run_id = "run_sse_tail_20261223T000000Z_xyz789"
+    art_dir = tmp_path / "data" / "runs" / run_id
+    art_dir.mkdir(parents=True)
+    log_file = art_dir / "live.log"
+    report_file = art_dir / "report.json"
+    log_file.write_text("boot\n", encoding="utf-8")
+    report_file.write_text('{"overall_status": "RUNNING"}', encoding="utf-8")
+
+    # Giữ run.lock để đảm bảo trạng thái RUNNING được stream trực tiếp
+    lock_fh = (art_dir / "run.lock").open("a")
+    fcntl.flock(lock_fh, fcntl.LOCK_EX)
+
+    def writer():
+        time.sleep(0.2)
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write("step-3-output\n")
+        time.sleep(0.3)
+        report_file.write_text('{"overall_status": "VERIFIED_READY_FOR_PR"}', encoding="utf-8")
+
+    t = threading.Thread(target=writer, daemon=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CRASHPILOT_SYNC_INTERVAL_MIN", "0")
+    try:
+        t.start()
+        with TestClient(server.app, base_url="http://localhost", client=("127.0.0.1", 5001)) as client:
+            resp = client.get(f"/api/runs/{run_id}/live-log/stream")
+            assert resp.status_code == 200
+            assert '"reset": true' in resp.text
+            assert "boot\\n" in resp.text
+            assert '"reset": false' in resp.text
+            assert "step-3-output\\n" in resp.text
+            assert "event: done" in resp.text
+            assert "VERIFIED_READY_FOR_PR" in resp.text
+    finally:
+        t.join(timeout=5)
+        fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        lock_fh.close()
+
+
+def test_run_status_sse_stream_closes_on_completed_run(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api import server
+
+    run_id = "run_status_done_20261223T000000Z_abc"
+    art_dir = tmp_path / "data" / "runs" / run_id
+    art_dir.mkdir(parents=True)
+    (art_dir / "report.json").write_text(
+        '{"overall_status": "DRY_RUN_VERIFIED", "current_step": null, '
+        '"steps": [{"step_number": 1, "name": "Guard", "status": "passed", "summary": "ok"}]}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CRASHPILOT_SYNC_INTERVAL_MIN", "0")
+    with TestClient(server.app, base_url="http://localhost", client=("127.0.0.1", 5001)) as client:
+        resp = client.get(f"/api/runs/{run_id}/status/stream")
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+        assert "event: status" in resp.text
+        assert "DRY_RUN_VERIFIED" in resp.text
+        assert "event: done" in resp.text
+
+        bad = client.get("/api/runs/..%2fetc/status/stream")
+        assert bad.status_code in (400, 404)
+
+
+def test_dashboard_sse_eventsource_updates_live_log_in_browser():
+    from urllib.parse import urlsplit
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from app.api import server
+
+    run_id = "run_browser_sse_1"
+    project_bundle = {
+        "project": {
+            "key": "demo",
+            "name": "Demo SSE",
+            "platform": "flutter",
+            "enabled": True,
+            "repo_exists": True,
+            "repository_path": "/tmp/demo",
+            "base_branch": "main",
+            "dry_run": False,
+        },
+        "kpis": {"tasks": 1, "issues": 0, "progress_pct": 0, "prs": 0, "completed": 0},
+        "discovery_status": {},
+        "task_queue": [],
+        "execution_pipeline": [],
+        "progress_7d": [],
+        "recent_tasks": [
+            {
+                "task_id": "TASK-1001",
+                "id": "cls_sse",
+                "cluster_id": "cls_sse",
+                "title": "Running SSE task",
+                "status": "running",
+                "workflow_status": "IN_PROGRESS",
+                "priority": "high",
+                "specialist": "bug_fix",
+                "specialist_label": "Bug Fix",
+                "source": "Crashlytics",
+                "latest_run_id": run_id,
+                "latest_run": {
+                    "run_id": run_id,
+                    "cluster_id": "cls_sse",
+                    "overall_status": "RUNNING",
+                    "status_group": "running",
+                    "steps": [{"step_number": 3, "name": "Execution", "status": "running", "summary": "Working"}],
+                    "verification": {},
+                },
+            }
+        ],
+        "verifications": {"kpis": {}, "recent": [], "queue": [], "failed": [], "self_healing": [], "deliveries": []},
+        "hardening": {"summary": {}, "review_center": [], "proposals": [], "environment_rules": {}, "change_history": []},
+        "activity": [],
+        "issues": [],
+        "prs": [],
+        "cycles": [
+            {
+                "run_id": run_id,
+                "cluster_id": "cls_sse",
+                "overall_status": "RUNNING",
+                "status_group": "running",
+                "steps": [{"step_number": 3, "name": "Execution", "status": "running", "summary": "Working"}],
+                "verification": {},
+            }
+        ],
+        "logs": [],
+    }
+    overview = {
+        "kpis": {"total_projects": 1, "enabled_projects": 1, "total_tasks": 1, "in_progress": 1},
+        "task_status": {"total": 1, "running": 1},
+        "processing_flow": [],
+        "projects_overview": [{"key": "demo", "name": "Demo SSE", "enabled": True, "status": "running", "tasks_count": 1}],
+        "recent_activity": [],
+        "trend_7d": [],
+        "failed_tasks": [],
+        "workers": {"running": 1, "scheduler": {"enabled": False, "running": False}},
+    }
+
+    def respond(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/":
+            route.fulfill(content_type="text/html", body=server.DASHBOARD_FILE.read_text())
+        elif url.path == "/api/dashboard/overview":
+            route.fulfill(json=overview)
+        elif url.path == "/api/projects/demo/overview":
+            route.fulfill(json=project_bundle)
+        elif url.path == f"/api/runs/{run_id}/live-log/stream":
+            sse_body = (
+                'event: log\ndata: {"chunk": "SSE_LIVE_LINE_42\\n", "offset": 17, "reset": true}\n\n'
+                'event: done\ndata: {"status": "VERIFIED_READY_FOR_PR", "offset": 17}\n\n'
+            )
+            route.fulfill(content_type="text/event-stream", body=sse_body)
+        elif url.path == f"/api/runs/{run_id}/live-log":
+            route.fulfill(json={"run_id": run_id, "exists": False, "log_text": "", "bytes": 0})
+        elif url.path == "/api/settings/agents":
+            route.fulfill(json={"enable_agent_execution": True, "default_agent": "claude", "routing": {}, "agents": []})
+        elif url.path == "/api/sync/status":
+            route.fulfill(json={"enabled": False, "running": False})
+        else:
+            route.fulfill(json={})
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chromium")
+        page = browser.new_page()
+        page.route("**/*", respond)
+        page.goto("http://dashboard.test/")
+        page.locator("#nav-projects").click()
+        page.locator("#pd-subtabs [data-subtab='tasks']").click()
+        expect(page.locator("#live-log-pre")).to_contain_text("SSE_LIVE_LINE_42")
+        browser.close()
